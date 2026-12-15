@@ -3,6 +3,7 @@ import { TcMonogram, IconArrow, IconShield } from '@/components/icons';
 import { Button, Field, Input } from '@/components/ui';
 import { GoogleSignInButton } from '@/components/google-sign-in';
 import { TurnstileWidget, type TurnstileConfigState } from '@/components/turnstile-widget';
+import { InteractiveDotField } from '@/components/interactive-dot-field';
 import { useToast } from '@/components/toast';
 import { useI18n } from '@/lib/i18n';
 import { store } from '@/lib/store';
@@ -86,10 +87,11 @@ export function LoginPage({ navigate, isAdminLogin = false }: LoginPageProps) {
   };
 
   return (
-    <div className="relative flex min-h-[82vh] items-center justify-center px-4 sm:px-5 py-12 sm:py-16">
-      <div className="pointer-events-none absolute top-10 left-1/2 h-[360px] w-[620px] -translate-x-1/2 rounded-full bg-violet-600/12 blur-[120px]" aria-hidden="true" />
+    <div className="relative flex min-h-[calc(100vh-76px)] items-center justify-center overflow-hidden px-4 sm:px-5 py-12 sm:py-16">
+      <InteractiveDotField />
+      <div className="pointer-events-none absolute top-10 left-1/2 h-[360px] w-[620px] -translate-x-1/2 rounded-full bg-violet-600/10 blur-[120px]" aria-hidden="true" />
 
-      <div className="grad-border glass relative w-full max-w-md rounded-2xl p-5 sm:p-9">
+      <div className="grad-border glass relative z-10 w-full max-w-md rounded-2xl p-5 sm:p-9 shadow-2xl">
         {/* Monogram Brand Header */}
         <button
           type="button"

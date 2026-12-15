@@ -32,10 +32,10 @@ export function Footer({ navigate }: FooterProps) {
             >
               <TcMonogram className="h-9 w-9 shrink-0" />
               <div>
-                <span className="font-display text-sm sm:text-base font-bold tracking-[0.18em] sm:tracking-[0.2em] text-[var(--color-ink)] block">
+                <span className="font-display text-lg sm:text-xl font-extrabold uppercase tracking-[0.14em] text-[var(--color-ink)] block">
                   THE CREATORS
                 </span>
-                <span className="font-mono text-[9px] sm:text-[10px] uppercase tracking-[0.18em] sm:tracking-[0.22em] text-[var(--color-orchid)] block">
+                <span className="font-mono text-[9px] sm:text-[10px] uppercase tracking-[0.18em] sm:tracking-[0.22em] text-[#D6523A] block">
                   Build · Break · On Demand
                 </span>
               </div>
@@ -51,7 +51,7 @@ export function Footer({ navigate }: FooterProps) {
                 href={OFFICIAL_CHANNELS.discord}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center sm:justify-start gap-2 rounded-xl border border-[var(--color-line)] bg-[var(--color-raise)] px-3.5 py-2.5 text-xs font-medium text-[var(--color-ink)] hover:border-[var(--color-violet)] hover:text-[var(--color-orchid)] transition"
+                className="inline-flex items-center justify-center sm:justify-start gap-2 rounded-xl border border-[var(--color-line)] bg-[var(--color-raise)] px-3.5 py-2.5 text-xs font-medium text-[var(--color-ink)] hover:border-[#D6523A] hover:text-[#D6523A] transition"
               >
                 <IconDiscord className="h-4 w-4 text-[#5865F2] shrink-0" />
                 <span>Discord Community</span>
@@ -71,7 +71,7 @@ export function Footer({ navigate }: FooterProps) {
 
           {/* Disciplines / Services */}
           <div>
-            <h5 className="font-mono text-xs font-semibold uppercase tracking-[0.2em] text-[var(--color-orchid)] mb-4">
+            <h5 className="font-mono text-xs font-semibold uppercase tracking-[0.18em] text-[#D6523A] mb-4">
               Disciplines
             </h5>
             <ul className="space-y-2.5 text-sm">

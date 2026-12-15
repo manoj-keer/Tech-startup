@@ -545,67 +545,91 @@ class AppStore {
     return true;
   }
 
-  public async changePassword(userId: string, currentPlain: string, newPlain: string): Promise<{ success: boolean; error?: string }> {
-    const idx = this.users.findIndex((u) => u.id === userId);
-    if (idx === -1) return { success: false, error: 'User not found.' };
-    const u = this.users[idx];
-
-    const isCurrentValid = verifyPassword(currentPlain, u.passwordHash);
-    if (!isCurrentValid) {
-      return { success: false, error: 'Current password is incorrect.' };
+  public async changePassword(
+    userId: string,
+    currentPlain: string,
+    newPlain: string
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!currentPlain || !newPlain) {
+      return { success: false, error: 'Current password and new password are required.' };
     }
-
     if (newPlain.length < 8) {
       return { success: false, error: 'New password must be at least 8 characters long.' };
     }
 
-    u.passwordHash = await hashPassword(newPlain);
-    this.saveUsers();
-    this.logAudit(u.email, 'user.password_change', 'Password updated from account settings');
-    this.emit();
-    return { success: true };
+    try {
+      const res = await api<{ ok: boolean; message?: string }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: currentPlain,
+          newPassword: newPlain,
+        }),
+      });
+
+      if (res && res.ok) {
+        const idx = this.users.findIndex((u) => u.id === userId);
+        if (idx !== -1) {
+          this.users[idx].passwordHash = await hashPassword(newPlain);
+          this.saveUsers();
+        }
+        this.logAudit(this.sessionUser?.email || userId, 'user.password_change', 'Password updated from account settings');
+        this.emit();
+        return { success: true };
+      }
+      return { success: false, error: 'Password update failed.' };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Current password is incorrect or password update failed.',
+      };
+    }
   }
 
-  // Password Reset Flow
+  // Password Reset Flow (strictly server-verified & SMTP provider confirmed)
   public async requestPasswordReset(
     email: string,
     turnstileToken?: string | null
-  ): Promise<{ success: boolean; token?: string; error?: string }> {
+  ): Promise<{ success: boolean; message?: string; error?: string; code?: string }> {
     const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+      return { success: false, error: 'Please enter a valid email address.' };
+    }
+
     try {
-      await api<{ ok: boolean; message: string }>('/api/auth/forgot', {
+      const res = await api<{
+        ok: boolean;
+        emailDispatched?: boolean;
+        message?: string;
+        error?: string;
+        code?: string;
+      }>('/api/auth/forgot', {
         method: 'POST',
         body: JSON.stringify({
           email: cleanEmail,
           ...(turnstileToken ? { turnstileToken } : {}),
         }),
       });
-      return { success: true };
-    } catch (err: any) {
-      if (err instanceof ApiError || err?.message) {
-        return { success: false, error: err.message || 'Password reset request failed.' };
+
+      if (res && res.ok && res.emailDispatched !== false) {
+        return {
+          success: true,
+          message:
+            res.message ||
+            'If an account with that email exists, a password reset link has been sent to your inbox.',
+        };
       }
-      // Offline-only fallback
-      const user = this.users.find((u) => u.email.toLowerCase() === cleanEmail);
-      if (!user) {
-        return { success: true };
-      }
-      const tokenBytes = new Uint8Array(16);
-      crypto.getRandomValues(tokenBytes);
-      const token = Array.from(tokenBytes).map((b) => b.toString(16).padStart(2, '0')).join('');
-      const tokenHash = await hashPassword(token);
-      const resetRecord: PasswordResetToken = {
-        token,
-        tokenHash,
-        email: cleanEmail,
-        userId: user.id,
-        expiresAt: Date.now() + 60 * 60 * 1000,
-        used: false,
+
+      return {
+        success: false,
+        error: res?.error || 'Unable to send password reset email.',
+        code: res?.code,
       };
-      this.resets.push(resetRecord);
-      this.saveResets();
-      this.logAudit(cleanEmail, 'auth.password_reset_requested', 'Reset token created (valid 1 hr)');
-      return { success: true, token };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Password reset request failed. Please try again later.',
+        code: err?.code,
+      };
     }
   }
 
@@ -614,12 +638,15 @@ class AppStore {
     newPlain: string,
     turnstileToken?: string | null
   ): Promise<{ success: boolean; error?: string }> {
-    if (!token || !newPlain || newPlain.length < 8) {
+    if (!token || !token.trim()) {
+      return { success: false, error: 'Reset token is required.' };
+    }
+    if (!newPlain || newPlain.length < 8) {
       return { success: false, error: 'Password must be at least 8 characters.' };
     }
 
     try {
-      const res = await api<{ ok: boolean; message: string }>('/api/auth/reset', {
+      const res = await api<{ ok: boolean; message?: string }>('/api/auth/reset', {
         method: 'POST',
         body: JSON.stringify({
           token: token.trim(),
@@ -632,33 +659,32 @@ class AppStore {
       }
       return { success: false, error: 'Password reset failed.' };
     } catch (err: any) {
-      if (err instanceof ApiError || err?.message) {
-        return { success: false, error: err.message || 'Password reset failed.' };
+      return {
+        success: false,
+        error: err?.message || 'Password reset failed.',
+      };
+    }
+  }
+
+  public async validateResetToken(token: string): Promise<{ valid: boolean; error?: string }> {
+    const cleanToken = token.trim();
+    if (!cleanToken) {
+      return { valid: false, error: 'Reset token is required.' };
+    }
+    try {
+      const res = await api<{ ok: boolean; valid: boolean; error?: string }>(
+        `/api/auth/reset/validate?token=${encodeURIComponent(cleanToken)}`
+      );
+      if (res && res.valid) {
+        return { valid: true };
       }
+      return { valid: false, error: res?.error || 'Invalid or expired password reset token.' };
+    } catch (err: any) {
+      return {
+        valid: false,
+        error: err?.message || 'Invalid or expired password reset token.',
+      };
     }
-
-    // Offline-only fallback
-    const record = this.resets.find((r) => r.token === token && !r.used);
-    if (!record) {
-      return { success: false, error: 'This reset token is invalid or has already been used.' };
-    }
-
-    if (Date.now() > record.expiresAt) {
-      return { success: false, error: 'This reset link has expired. Please request a new one.' };
-    }
-
-    const user = this.users.find((u) => u.id === record.userId);
-    if (!user) {
-      return { success: false, error: 'Account not found.' };
-    }
-
-    user.passwordHash = await hashPassword(newPlain);
-    record.used = true;
-    this.saveUsers();
-    this.saveResets();
-    this.logAudit(user.email, 'auth.password_reset_completed', 'Password reset with single-use token');
-    this.emit();
-    return { success: true };
   }
 
   // Server-Managed Persistent Session Verification
@@ -669,7 +695,7 @@ class AppStore {
 
     this.sessionCheckPromise = (async () => {
       try {
-        const res = await api<{ ok: boolean; user: PublicUser }>('/api/auth/me');
+        const res = await api<{ ok: boolean; authenticated?: boolean; user: PublicUser | null }>('/api/auth/me');
         if (res && res.ok && res.user) {
           this.setSessionUserInternal(res.user);
           this.sessionChecked = true;
@@ -677,6 +703,8 @@ class AppStore {
           this.syncServerProjects().catch(() => {});
           return res.user;
         }
+        // Server responded cleanly with unauthenticated status
+        this.setSessionUserInternal(null);
       } catch (err: unknown) {
         // Clear frontend session when server rejects with 401/403 (expired, revoked, or suspended)
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {

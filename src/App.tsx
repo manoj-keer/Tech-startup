@@ -80,7 +80,8 @@ export default function App() {
   const isAdmin = currentPath.startsWith('/admin') && currentPath !== '/admin/login';
   const isAuthPage = ['/login', '/register', '/forgot-password', '/reset-password', '/admin/login'].includes(currentPath);
   const showChrome = !isDashboard && !isAdmin;
-  const showTagline = showChrome && !isAuthPage;
+  const isHomeRoute = currentPath === '/' || currentPath === '/process' || currentPath === '/community';
+  const showTagline = showChrome && !isAuthPage && !isHomeRoute;
 
   const renderContent = () => {
     // 1. Service Detail (/services/:slug)
@@ -158,10 +159,10 @@ export default function App() {
     <ThemeProvider>
       <I18nProvider>
         <ToastProvider>
-          <div className="relative min-h-screen bg-[var(--color-void)] text-[var(--color-ink)] selection:bg-violet-500/30 selection:text-white overflow-x-clip">
+          <div className="relative min-h-screen bg-[var(--color-void)] text-[var(--color-ink)] selection:bg-[#D6523A]/30 selection:text-white overflow-x-clip">
             <div className="noise-overlay" aria-hidden="true" />
             {showChrome && <Navbar currentPath={currentPath} navigate={navigate} />}
-            <main className={`overflow-x-clip ${showChrome ? 'pt-16' : ''}`}>
+            <main className={`overflow-x-clip ${showChrome && !isHomeRoute ? 'pt-16 lg:pt-[76px]' : ''}`}>
               {showTagline && <TaglineStrip />}
               {renderContent()}
             </main>

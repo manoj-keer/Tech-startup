@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
@@ -223,12 +224,30 @@ const MEMORY_LOGS: Array<{ id: string; actor: string; action: string; detail: st
 
 const MEMORY_SESSIONS = new Map<string, { sessionId: string; userId: string; expiresAt: number; revoked: boolean }>();
 
+interface MemoryPasswordReset {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: number;
+  usedAt: string | null;
+}
+const MEMORY_PASSWORD_RESETS = new Map<string, MemoryPasswordReset>();
+
+const EMAIL_FORMAT_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isValidEmailAddress(email: string): boolean {
+  return Boolean(email && email.length <= 254 && EMAIL_FORMAT_REGEX.test(email));
+}
+
 // Helper functions
 function hashPassword(plain: string): string {
   return bcrypt.hashSync(plain, 10);
 }
 
 function verifyPassword(plain: string, hash: string): boolean {
+  if (!plain || !hash || !hash.startsWith('$2')) {
+    return false;
+  }
   try {
     return bcrypt.compareSync(plain, hash);
   } catch {
@@ -582,12 +601,14 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
           passwordHash: row.password_hash,
         };
       }
+      // Session token not found in PostgreSQL when DB query succeeded
+      return null;
     } catch (err) {
       console.warn('[Session Lookup Warning] DB query failed, falling back to memory check:', err);
     }
   }
 
-  // Memory fallback
+  // Memory fallback (only when DATABASE_URL is not configured or DB query threw an exception)
   const memSession = MEMORY_SESSIONS.get(tokenHash);
   if (memSession) {
     if (memSession.revoked || memSession.expiresAt < Date.now()) return null;
@@ -595,16 +616,6 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
     if (!user || user.suspended) return null;
     return user;
   }
-
-  // Legacy fallback for base64 userId:timestamp tokens during transition
-  try {
-    const decoded = Buffer.from(rawToken, 'base64').toString('utf-8');
-    if (decoded.includes(':')) {
-      const [userId] = decoded.split(':');
-      const user = MEMORY_USERS.find((u) => u.id === userId);
-      if (user && !user.suspended) return user;
-    }
-  } catch {}
 
   return null;
 }
@@ -862,9 +873,12 @@ async function verifyTurnstileToken(req: Request, res: Response, actionName: str
   const timeoutId = setTimeout(() => controller.abort(), 8000);
 
   try {
-    const cfConnectingIp = String(req.headers['cf-connecting-ip'] || '').trim();
     const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    const remoteIp = sanitizeRemoteIp(cfConnectingIp || forwardedFor || req.socket?.remoteAddress || '');
+    const cfConnectingIp = String(req.headers['cf-connecting-ip'] || '').trim();
+    const remoteIp =
+      process.env.TURNSTILE_SEND_REMOTEIP === 'true'
+        ? sanitizeRemoteIp(forwardedFor || cfConnectingIp || req.socket?.remoteAddress || '')
+        : null;
 
     const formData = new URLSearchParams();
     formData.append('secret', secretKey!);
@@ -997,6 +1011,281 @@ app.post('/api/auth/turnstile-diagnostic', (req: Request, res: Response) => {
  * Informs the frontend whether Google OAuth and Cloudflare Turnstile are configured
  * and returns only public keys (never secrets).
  */
+interface SmtpConfiguration {
+  configured: boolean;
+  provider: 'smtp' | 'resend' | 'sendgrid' | 'unconfigured';
+  host: string | null;
+  port: number;
+  secure: boolean;
+  user: string | null;
+  pass: string | null;
+  apiKey: string | null;
+  from: string;
+  allowLocalUnauth: boolean;
+}
+
+function getSmtpConfig(): SmtpConfiguration {
+  const resendApiKey = sanitizeEnvKey(process.env.RESEND_API_KEY);
+  const sendgridApiKey = sanitizeEnvKey(process.env.SENDGRID_API_KEY);
+
+  const explicitHost =
+    sanitizeEnvKey(process.env.SMTP_HOST) ||
+    sanitizeEnvKey(process.env.EMAIL_HOST) ||
+    sanitizeEnvKey(process.env.MAIL_HOST);
+  const rawPort = Number(
+    process.env.SMTP_PORT || process.env.EMAIL_PORT || process.env.MAIL_PORT || 587
+  );
+  const port = Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 587;
+  const pass =
+    sanitizeEnvKey(process.env.SMTP_PASS) ||
+    sanitizeEnvKey(process.env.EMAIL_PASS) ||
+    sanitizeEnvKey(process.env.MAIL_PASS) ||
+    sanitizeEnvKey(process.env.GMAIL_APP_PASSWORD);
+  const adminEmail = sanitizeEnvKey(process.env.ADMIN_EMAIL);
+  const explicitUser =
+    sanitizeEnvKey(process.env.SMTP_USER) ||
+    sanitizeEnvKey(process.env.EMAIL_USER) ||
+    sanitizeEnvKey(process.env.MAIL_USER) ||
+    sanitizeEnvKey(process.env.GMAIL_USER);
+  const user =
+    explicitUser ||
+    (pass && adminEmail && adminEmail.toLowerCase().endsWith('@gmail.com') ? adminEmail : null);
+  const host =
+    explicitHost ||
+    (pass && user && user.toLowerCase().endsWith('@gmail.com') ? 'smtp.gmail.com' : null);
+
+  const allowLocalUnauth =
+    process.env.NODE_ENV !== 'production' &&
+    process.env.SMTP_ALLOW_UNAUTH === 'true' &&
+    Boolean(host && (host === '127.0.0.1' || host === 'localhost'));
+
+  const smtpConfigured = Boolean(host && ((user && pass) || allowLocalUnauth));
+  const provider: SmtpConfiguration['provider'] = smtpConfigured
+    ? 'smtp'
+    : resendApiKey
+    ? 'resend'
+    : sendgridApiKey
+    ? 'sendgrid'
+    : 'unconfigured';
+  const configured = provider !== 'unconfigured';
+
+  const defaultFromAddress =
+    sanitizeEnvKey(process.env.SMTP_FROM) ||
+    sanitizeEnvKey(process.env.EMAIL_FROM) ||
+    sanitizeEnvKey(process.env.MAIL_FROM) ||
+    (user && user.includes('@') ? `THE CREATORS <${user}>` : null) ||
+    (adminEmail && adminEmail.includes('@') ? `THE CREATORS <${adminEmail}>` : null) ||
+    'THE CREATORS <noreply@thecreators.tech>';
+
+  return {
+    configured,
+    provider,
+    host,
+    port,
+    secure: port === 465,
+    user,
+    pass,
+    apiKey: resendApiKey || sendgridApiKey || null,
+    from: defaultFromAddress,
+    allowLocalUnauth,
+  };
+}
+
+function createSmtpTransporter(smtp: SmtpConfiguration) {
+  return nodemailer.createTransport({
+    host: smtp.host!,
+    port: smtp.port,
+    secure: smtp.secure,
+    auth: smtp.user && smtp.pass ? { user: smtp.user, pass: smtp.pass } : undefined,
+    tls: smtp.allowLocalUnauth ? { rejectUnauthorized: false } : undefined,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+  });
+}
+
+function resolveResetFrontendOrigin(req: Request): string {
+  const candidates = [
+    typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '',
+    typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate).origin;
+      const isAllowed =
+        defaultAllowedOrigins.includes(parsed) ||
+        parsed.endsWith('.vercel.app') ||
+        parsed.endsWith('.run.app') ||
+        parsed.includes('localhost:') ||
+        parsed.includes('127.0.0.1:');
+      if (isAllowed) {
+        return parsed.replace(/\/+$/, '');
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  const currentFrontendUrl = process.env.FRONTEND_URL?.trim() || rawFrontendUrl;
+  if (currentFrontendUrl) {
+    return currentFrontendUrl.replace(/\/+$/, '');
+  }
+  const currentAppUrl = process.env.APP_URL?.trim() || rawAppUrl;
+  if (currentAppUrl) {
+    return currentAppUrl.replace(/\/+$/, '');
+  }
+
+  const proto = isHttpsRequest(req) ? 'https' : 'http';
+  const host = req.get('host') || 'localhost:3000';
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+async function sendPasswordResetEmail(
+  toEmail: string,
+  recipientName: string,
+  resetUrl: string
+): Promise<{ accepted: boolean; errorReason?: string }> {
+  const smtp = getSmtpConfig();
+  if (!smtp.configured) {
+    return { accepted: false, errorReason: 'unconfigured' };
+  }
+
+  const safeName = (recipientName || 'Client').replace(/[<>]/g, '').trim() || 'Client';
+  const subject = 'Reset Your Password — THE CREATORS';
+  const textBody = [
+    `Hello ${safeName},`,
+    '',
+    'We received a request to reset the password for your THE CREATORS account.',
+    'Click or copy the single-use link below to set a new password (valid for 1 hour):',
+    '',
+    resetUrl,
+    '',
+    'If you did not request a password reset, you can safely ignore this email and your password will remain unchanged.',
+    '',
+    '— THE CREATORS Security Team',
+  ].join('\n');
+  const htmlBody = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 32px 24px; background-color: #0b0b14; color: #ecebf6; border-radius: 16px; border: 1px solid #232338;">
+      <div style="font-size: 12px; font-weight: 700; letter-spacing: 0.2em; color: #a855f7; text-transform: uppercase; margin-bottom: 16px;">
+        THE CREATORS — PASSWORD RECOVERY
+      </div>
+      <h2 style="margin: 0 0 12px; font-size: 22px; color: #ffffff;">Reset Your Password</h2>
+      <p style="font-size: 14px; line-height: 1.6; color: #b4b2c8; margin: 0 0 24px;">
+        Hello ${safeName}, we received a request to reset the password for your account. Use the button below to choose a new password. This single-use link expires in <strong>1 hour</strong>.
+      </p>
+      <div style="margin: 24px 0;">
+        <a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: linear-gradient(135deg, #7c3aed, #2563eb); color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; border-radius: 10px;">
+          Reset Password
+        </a>
+      </div>
+      <p style="font-size: 12px; line-height: 1.5; color: #8e8ca8; word-break: break-all; margin: 16px 0 0;">
+        Or copy and paste this URL into your browser:<br />
+        <a href="${resetUrl}" style="color: #a855f7;">${resetUrl}</a>
+      </p>
+      <hr style="border: 0; border-top: 1px solid #232338; margin: 24px 0;" />
+      <p style="font-size: 12px; color: #6c6a85; margin: 0;">
+        If you did not request a password reset, you can safely ignore this message. Your account remains secure.
+      </p>
+    </div>
+  `;
+
+  if (smtp.provider === 'resend' && smtp.apiKey) {
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${smtp.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: smtp.from,
+          to: [toEmail],
+          subject,
+          text: textBody,
+          html: htmlBody,
+        }),
+      });
+      if (resp.ok) {
+        return { accepted: true };
+      }
+      return { accepted: false, errorReason: `resend_http_${resp.status}` };
+    } catch {
+      return { accepted: false, errorReason: 'resend_network_error' };
+    }
+  }
+
+  if (smtp.provider === 'sendgrid' && smtp.apiKey) {
+    try {
+      const fromEmailMatch = smtp.from.match(/<([^>]+)>/);
+      const fromEmail = fromEmailMatch ? fromEmailMatch[1].trim() : smtp.from.trim();
+      const resp = await fetch('https://api.sendgrid.com/v3/mail/send', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${smtp.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          personalizations: [{ to: [{ email: toEmail }] }],
+          from: { email: fromEmail, name: 'THE CREATORS' },
+          subject,
+          content: [
+            { type: 'text/plain', value: textBody },
+            { type: 'text/html', value: htmlBody },
+          ],
+        }),
+      });
+      if (resp.ok || resp.status === 202) {
+        return { accepted: true };
+      }
+      return { accepted: false, errorReason: `sendgrid_http_${resp.status}` };
+    } catch {
+      return { accepted: false, errorReason: 'sendgrid_network_error' };
+    }
+  }
+
+  if (!smtp.host) {
+    return { accepted: false, errorReason: 'unconfigured' };
+  }
+
+  try {
+    const transporter = createSmtpTransporter(smtp);
+    const info = await transporter.sendMail({
+      from: smtp.from,
+      to: toEmail,
+      subject,
+      text: textBody,
+      html: htmlBody,
+    });
+
+    const acceptedCount = Array.isArray(info?.accepted) ? info.accepted.length : 0;
+    if (acceptedCount > 0) {
+      return { accepted: true };
+    }
+    return { accepted: false, errorReason: 'recipient_rejected' };
+  } catch (err: unknown) {
+    const code =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : 'smtp_error';
+    return { accepted: false, errorReason: code };
+  }
+}
+
+async function verifySmtpConnection(): Promise<boolean> {
+  const smtp = getSmtpConfig();
+  if (!smtp.configured) return false;
+  if (smtp.provider === 'resend' || smtp.provider === 'sendgrid') {
+    return Boolean(smtp.apiKey);
+  }
+  if (!smtp.host) return false;
+  try {
+    const transporter = createSmtpTransporter(smtp);
+    await transporter.verify();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 app.get('/api/auth/config', (_req: Request, res: Response) => {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim() || null;
   const turnstileSiteKey = getTurnstileSiteKey();
@@ -1006,11 +1295,13 @@ app.get('/api/auth/config', (_req: Request, res: Response) => {
   const turnstileMisconfigured = Boolean(
     (turnstileSiteKey && !turnstileSecretKey) || (!turnstileSiteKey && turnstileSecretKey)
   );
+  const smtp = getSmtpConfig();
 
   return res.json({
     ok: true,
     googleClientId: clientId,
     isConfigured: Boolean(clientId),
+    emailResetConfigured: smtp.configured,
     turnstileSiteKey: turnstileEnabled ? turnstileSiteKey : null,
     turnstileEnabled,
     turnstileRequired:
@@ -1291,21 +1582,24 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/register', async (req: Request, res: Response) => {
-  if (!(await verifyTurnstileToken(req, res, 'register'))) {
-    return;
-  }
-
   const { name, email, password, phone, age } = req.body || {};
 
-  if (!name || typeof name !== 'string' || name.trim().length < 2) {
-    return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+  if (!name || typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 120) {
+    return res.status(400).json({ error: 'Full name must be between 2 and 120 characters.' });
   }
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!isValidEmailAddress(cleanEmail)) {
     return res.status(400).json({ error: 'Please enter a valid email address.' });
   }
   if (!password || typeof password !== 'string' || password.length < 8) {
     return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+  if (password.length > 1024) {
+    return res.status(400).json({ error: 'Password exceeds maximum permitted length.' });
+  }
+
+  if (!(await verifyTurnstileToken(req, res, 'register'))) {
+    return;
   }
 
   let newUser: ServerUser;
@@ -1353,8 +1647,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       return res.status(409).json({ error: 'An account with this email already exists. Try logging in.' });
     }
 
+    const id = `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const referralCode = generateReferralCode(`${id}:${cleanEmail}`);
     newUser = {
-      id: `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      id,
       name: name.trim(),
       email: cleanEmail,
       phone: phone ? String(phone).trim() : null,
@@ -1364,6 +1660,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       suspended: false,
       googleId: null,
       avatarUrl: null,
+      referralCode,
       createdAt: new Date().toISOString(),
       passwordHash: hashPassword(password),
     };
@@ -1372,7 +1669,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
 
   // Create persistent session
   await createUserSession(newUser, req, res);
-  logAudit(cleanEmail, 'auth.register', 'New client registered');
+  logAudit(maskEmail(cleanEmail), 'auth.register', 'New client registered');
 
   const { passwordHash: _, ...publicUser } = newUser;
   return res.status(201).json({
@@ -1383,15 +1680,27 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/login', async (req: Request, res: Response) => {
-  if (!(await verifyTurnstileToken(req, res, 'login'))) {
-    return;
+  const { email, password } = req.body || {};
+
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Email and password are required.' });
   }
 
-  const { email, password } = req.body || {};
-  const cleanEmail = String(email || '').trim().toLowerCase();
-
+  const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail || !password) {
     return res.status(400).json({ error: 'Email and password are required.' });
+  }
+
+  if (!isValidEmailAddress(cleanEmail)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+
+  if (password.length > 1024) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+
+  if (!(await verifyTurnstileToken(req, res, 'login'))) {
+    return;
   }
 
   let user: ServerUser | null = null;
@@ -1409,25 +1718,26 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         suspended: boolean;
         google_id: string | null;
         avatar_url: string | null;
+        referral_code: string | null;
         created_at: string;
         password_hash: string;
       }>('SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail]);
 
       if (result.rows.length === 0) {
-        logAudit(cleanEmail, 'auth.login_failed', 'Account not found');
+        logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Account not found');
         return res.status(401).json({ error: 'Invalid email or password.' });
       }
 
       const row = result.rows[0];
-      if (row.suspended) {
-        logAudit(cleanEmail, 'auth.login_blocked', 'Account suspended');
-        return res.status(403).json({ error: 'This account has been suspended. Please contact support.' });
+      const isMatch = verifyPassword(password, row.password_hash);
+      if (!isMatch) {
+        logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Incorrect password');
+        return res.status(401).json({ error: 'Invalid email or password.' });
       }
 
-      const isMatch = verifyPassword(String(password), row.password_hash);
-      if (!isMatch) {
-        logAudit(cleanEmail, 'auth.login_failed', 'Incorrect password');
-        return res.status(401).json({ error: 'Invalid email or password.' });
+      if (row.suspended) {
+        logAudit(maskEmail(cleanEmail), 'auth.login_blocked', 'Account suspended');
+        return res.status(403).json({ error: 'This account has been suspended. Please contact support.' });
       }
 
       user = {
@@ -1441,6 +1751,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         suspended: Boolean(row.suspended),
         googleId: row.google_id,
         avatarUrl: row.avatar_url,
+        referralCode: row.referral_code,
         createdAt: new Date(row.created_at).toISOString(),
         passwordHash: row.password_hash,
       };
@@ -1451,17 +1762,17 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   } else {
     const memUser = MEMORY_USERS.find((u) => u.email.toLowerCase() === cleanEmail);
     if (!memUser) {
-      logAudit(cleanEmail, 'auth.login_failed', 'Account not found');
+      logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Account not found');
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    const isMatch = verifyPassword(password, memUser.passwordHash);
+    if (!isMatch) {
+      logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Incorrect password');
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
     if (memUser.suspended) {
-      logAudit(cleanEmail, 'auth.login_blocked', 'Account suspended');
+      logAudit(maskEmail(cleanEmail), 'auth.login_blocked', 'Account suspended');
       return res.status(403).json({ error: 'This account has been suspended. Please contact support.' });
-    }
-    const isMatch = verifyPassword(String(password), memUser.passwordHash);
-    if (!isMatch) {
-      logAudit(cleanEmail, 'auth.login_failed', 'Incorrect password');
-      return res.status(401).json({ error: 'Invalid email or password.' });
     }
     user = memUser;
   }
@@ -1469,7 +1780,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   // Create persistent session
   await ensureUserReferralCode(user);
   await createUserSession(user, req, res);
-  logAudit(cleanEmail, 'auth.login_success', `Role: ${user.role}`);
+  logAudit(maskEmail(cleanEmail), 'auth.login_success', `Role: ${user.role}`);
 
   const { passwordHash: _, ...publicUser } = user;
   return res.json({
@@ -1503,191 +1814,184 @@ app.post('/api/auth/logout', async (req: Request, res: Response) => {
 app.get('/api/auth/me', async (req: Request, res: Response) => {
   const user = await resolveAuthUser(req);
   if (!user) {
-    return res.status(401).json({ error: 'Not authenticated.' });
+    if (req.cookies?.[SESSION_COOKIE]) {
+      clearSessionCookie(res, req);
+    }
+    return res.status(200).json({ ok: false, authenticated: false, user: null });
   }
   await ensureUserReferralCode(user);
   const { passwordHash: _, ...publicUser } = user;
-  return res.json({ ok: true, user: publicUser });
+  return res.json({ ok: true, authenticated: true, user: publicUser });
 });
 
-function getPasswordResetMailConfig(): {
-  host: string;
-  port: number;
-  secure: boolean;
-  user: string;
-  pass: string;
-  from: string;
-  appUrl: string;
-} | null {
-  const host = process.env.SMTP_HOST?.trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const user = process.env.SMTP_USER?.trim();
-  const pass = process.env.SMTP_PASS;
-  const from = process.env.SMTP_FROM?.trim();
-  const secureSetting = process.env.SMTP_SECURE?.trim().toLowerCase();
-  const rawAppUrl =
-    process.env.FRONTEND_URL?.trim() ||
-    process.env.APP_URL?.trim() ||
-    (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000');
+/**
+ * Password recovery request endpoint.
+ * Strictly requires a configured SMTP email provider before claiming an email was sent.
+ * Never returns reset tokens in API responses and never exposes whether an email is registered.
+ */
+async function handleForgotPassword(req: Request, res: Response) {
+  const { email } = req.body || {};
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
 
-  if (
-    !host ||
-    !Number.isInteger(port) ||
-    port < 1 ||
-    port > 65535 ||
-    !user ||
-    !pass ||
-    !from ||
-    (secureSetting && secureSetting !== 'true' && secureSetting !== 'false') ||
-    !rawAppUrl
-  ) {
-    return null;
+  if (!isValidEmailAddress(cleanEmail)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
   }
 
-  let appUrl: URL;
-  try {
-    appUrl = new URL(rawAppUrl);
-  } catch {
-    return null;
-  }
-
-  const isLocalHttp =
-    process.env.NODE_ENV !== 'production' &&
-    appUrl.protocol === 'http:' &&
-    ['localhost', '127.0.0.1'].includes(appUrl.hostname);
-  if (appUrl.protocol !== 'https:' && !isLocalHttp) {
-    return null;
-  }
-
-  return {
-    host,
-    port,
-    secure: secureSetting ? secureSetting === 'true' : port === 465,
-    user,
-    pass,
-    from,
-    appUrl: appUrl.origin,
-  };
-}
-
-// Password recovery uses a one-hour, single-use token stored as a hash.
-app.post('/api/auth/forgot', async (req: Request, res: Response) => {
   if (!(await verifyTurnstileToken(req, res, 'forgot_password'))) {
     return;
   }
 
-  const { email } = req.body || {};
-  const cleanEmail = String(email || '').trim().toLowerCase();
-
-  if (!cleanEmail || !cleanEmail.includes('@')) {
-    return res.status(400).json({ error: 'Valid email address is required.' });
-  }
-
-  const mailConfig = getPasswordResetMailConfig();
-  if (!mailConfig) {
-    return res.status(503).json({ error: 'Password reset email is not configured on the server.' });
-  }
-  if (!isDbConfigured || !pool) {
-    return res.status(503).json({ error: 'Password reset is unavailable because the database is not configured.' });
-  }
-
-  let userId: string;
-  try {
-    const userResult = await query<{ id: string }>(
-      'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1',
-      [cleanEmail]
+  const smtp = getSmtpConfig();
+  if (!smtp.configured) {
+    logAudit(
+      'System',
+      'auth.password_reset_unconfigured',
+      'Password reset requested while SMTP email service is unconfigured'
     );
-    if (userResult.rows.length === 0) {
-      return res.json({
-        ok: true,
-        message: 'If that email address is registered, password reset instructions have been sent.',
+    return res.status(503).json({
+      ok: false,
+      emailDispatched: false,
+      code: 'EMAIL_SERVICE_UNCONFIGURED',
+      error:
+        'Password reset email service is not configured on the server. Please configure SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASS.',
+      requiredEnv: ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS'],
+    });
+  }
+
+  let targetUser: { id: string; name: string; email: string; suspended: boolean } | null = null;
+
+  if (isDbConfigured) {
+    try {
+      const uRes = await query<{ id: string; name: string; email: string; suspended: boolean }>(
+        'SELECT id, name, email, suspended FROM users WHERE LOWER(email) = $1 LIMIT 1',
+        [cleanEmail]
+      );
+      if (uRes.rows.length > 0) {
+        targetUser = uRes.rows[0];
+      }
+    } catch (err) {
+      console.error('[Password Reset Lookup Error]:', err);
+      return res.status(500).json({ error: 'Server error processing password reset request.' });
+    }
+  } else {
+    const memUser = MEMORY_USERS.find((u) => u.email.toLowerCase() === cleanEmail);
+    if (memUser) {
+      targetUser = {
+        id: memUser.id,
+        name: memUser.name,
+        email: memUser.email,
+        suspended: memUser.suspended,
+      };
+    }
+  }
+
+  if (targetUser && !targetUser.suspended) {
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const resetId = `rst_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+
+    if (isDbConfigured) {
+      try {
+        // Invalidate prior unused tokens for this user so only the newest reset link is valid
+        await query('UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [
+          targetUser.id,
+        ]);
+        await query(
+          'INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
+          [resetId, targetUser.id, tokenHash, expiresAt.toISOString()]
+        );
+      } catch (err) {
+        console.error('[Password Reset Insert Error]:', err);
+        return res.status(500).json({ error: 'Failed to initialize password reset request.' });
+      }
+    }
+
+    // Maintain in-memory reset record as well
+    for (const existing of MEMORY_PASSWORD_RESETS.values()) {
+      if (existing.userId === targetUser.id && !existing.usedAt) {
+        existing.usedAt = new Date().toISOString();
+      }
+    }
+    MEMORY_PASSWORD_RESETS.set(tokenHash, {
+      id: resetId,
+      userId: targetUser.id,
+      tokenHash,
+      expiresAt: expiresAt.getTime(),
+      usedAt: null,
+    });
+
+    const frontendOrigin = resolveResetFrontendOrigin(req);
+    const resetUrl = `${frontendOrigin}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+    const mailResult = await sendPasswordResetEmail(targetUser.email, targetUser.name, resetUrl);
+    if (!mailResult.accepted) {
+      // Roll back the un-emailed token so it does not remain active
+      MEMORY_PASSWORD_RESETS.delete(tokenHash);
+      if (isDbConfigured) {
+        await query('DELETE FROM password_resets WHERE id = $1', [resetId]).catch(() => {});
+      }
+      logAudit(
+        'System',
+        'auth.password_reset_email_failed',
+        `Reason: ${mailResult.errorReason || 'unknown'}`
+      );
+      return res.status(502).json({
+        ok: false,
+        emailDispatched: false,
+        code: 'EMAIL_DELIVERY_FAILED',
+        error: 'Unable to deliver password reset email at this time. Please try again later.',
       });
     }
-    userId = userResult.rows[0].id;
-  } catch (err) {
-    console.error('[Password Reset Lookup Error]:', err instanceof Error ? err.message : String(err));
-    return res.status(500).json({ error: 'Unable to process the password reset request right now.' });
-  }
 
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-  const resetId = `rst_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
-  const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
-
-  try {
-    await query(
-      'INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
-      [resetId, userId, tokenHash, expiresAt.toISOString()]
-    );
-  } catch (err) {
-    console.error('[Password Reset Store Error]:', err instanceof Error ? err.message : String(err));
-    return res.status(500).json({ error: 'Unable to process the password reset request right now.' });
-  }
-
-  const resetUrl = new URL('/reset-password', mailConfig.appUrl);
-  resetUrl.searchParams.set('token', rawToken);
-  const transporter = nodemailer.createTransport({
-    host: mailConfig.host,
-    port: mailConfig.port,
-    secure: mailConfig.secure,
-    auth: { user: mailConfig.user, pass: mailConfig.pass },
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 20000,
-  });
-
-  try {
-    await transporter.sendMail({
-      from: mailConfig.from,
-      to: cleanEmail,
-      subject: 'Reset your TheCreators password',
-      text: [
-        'We received a request to reset the password for your TheCreators account.',
-        '',
-        `Use this link within 60 minutes: ${resetUrl.toString()}`,
-        '',
-        'If you did not request a password reset, you can ignore this email.',
-      ].join('\n'),
-      html: [
-        '<p>We received a request to reset the password for your TheCreators account.</p>',
-        `<p><a href="${resetUrl.toString()}">Reset your password</a></p>`,
-        '<p>This link expires in 60 minutes and can only be used once.</p>',
-        '<p>If you did not request a password reset, you can ignore this email.</p>',
-      ].join(''),
-    });
-    logAudit(cleanEmail, 'auth.password_reset_request', 'Reset instructions sent by email');
-  } catch (err) {
-    console.error('[Password Reset Email Error]:', err instanceof Error ? err.message : String(err));
-    try {
-      await query('DELETE FROM password_resets WHERE id = $1', [resetId]);
-    } catch (cleanupError) {
-      console.error(
-        '[Password Reset Cleanup Error]:',
-        cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-      );
+    logAudit(maskEmail(cleanEmail), 'auth.password_reset_dispatched', 'Reset email accepted by SMTP server');
+  } else {
+    // For unknown or suspended accounts, verify SMTP transport health so broken SMTP never reports false success
+    const smtpHealthy = await verifySmtpConnection();
+    if (!smtpHealthy) {
+      logAudit('System', 'auth.password_reset_email_failed', 'Reason: smtp_verify_failed');
+      return res.status(502).json({
+        ok: false,
+        emailDispatched: false,
+        code: 'EMAIL_DELIVERY_FAILED',
+        error: 'Unable to deliver password reset email at this time. Please try again later.',
+      });
     }
-    return res.status(502).json({ error: 'Unable to send password reset email right now. Please try again later.' });
-  } finally {
-    transporter.close();
+    logAudit('System', 'auth.password_reset_noop', 'Password reset requested for non-existent or suspended email');
   }
 
+  // Uniform response prevents email enumeration while guaranteeing SMTP provider acceptance
   return res.json({
     ok: true,
-    message: 'If that email address is registered, password reset instructions have been sent.',
+    emailDispatched: true,
+    message: 'If an account with that email exists, a password reset link has been sent to your inbox.',
   });
-});
+}
 
-app.post('/api/auth/reset', async (req: Request, res: Response) => {
+app.post('/api/auth/forgot', handleForgotPassword);
+app.post('/api/auth/forgot-password', handleForgotPassword);
+
+async function handleResetPassword(req: Request, res: Response) {
+  const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  const newPassword =
+    typeof req.body?.password === 'string'
+      ? req.body.password
+      : typeof req.body?.newPassword === 'string'
+      ? req.body.newPassword
+      : '';
+
+  if (!rawToken || !newPassword || newPassword.length < 8) {
+    return res.status(400).json({ error: 'Valid token and a new password of at least 8 characters are required.' });
+  }
+  if (newPassword.length > 1024) {
+    return res.status(400).json({ error: 'Password exceeds maximum permitted length.' });
+  }
+
   if (!(await verifyTurnstileToken(req, res, 'reset_password'))) {
     return;
   }
 
-  const { token, password } = req.body || {};
-  if (!token || typeof token !== 'string' || !password || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).json({ error: 'Valid token and a new password of at least 8 characters are required.' });
-  }
-
-  const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
 
   if (isDbConfigured && pool) {
     const client = await pool.connect();
@@ -1715,14 +2019,27 @@ app.post('/api/auth/reset', async (req: Request, res: Response) => {
         return res.status(400).json({ error: 'This password reset token has expired.' });
       }
 
-      const pwHash = await bcrypt.hash(password, 10);
+      const pwHash = await bcrypt.hash(newPassword, 10);
       await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [pwHash, resetRow.user_id]);
-      await client.query('UPDATE password_resets SET used_at = NOW() WHERE id = $1', [resetRow.id]);
+      await client.query(
+        'UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL',
+        [resetRow.user_id]
+      );
       // Security measure: Revoke all existing active sessions when password is reset
       await client.query('UPDATE user_sessions SET revoked = true WHERE user_id = $1', [resetRow.user_id]);
 
       await client.query('COMMIT');
-      logAudit(resetRow.user_id, 'auth.password_reset_success', 'Password reset successfully completed; sessions revoked');
+
+      // Sync in-memory caches
+      const memReset = MEMORY_PASSWORD_RESETS.get(tokenHash);
+      if (memReset) memReset.usedAt = new Date().toISOString();
+      const memUser = MEMORY_USERS.find((u) => u.id === resetRow.user_id);
+      if (memUser) memUser.passwordHash = pwHash;
+      for (const sess of MEMORY_SESSIONS.values()) {
+        if (sess.userId === resetRow.user_id) sess.revoked = true;
+      }
+
+      logAudit(resetRow.user_id, 'auth.password_reset_success', 'Password reset completed; active sessions revoked');
 
       return res.json({
         ok: true,
@@ -1737,13 +2054,169 @@ app.post('/api/auth/reset', async (req: Request, res: Response) => {
     }
   }
 
-  return res.status(503).json({ error: 'Database service unavailable.' });
+  // In-memory mode when DATABASE_URL is not configured
+  const memReset = MEMORY_PASSWORD_RESETS.get(tokenHash);
+  if (!memReset) {
+    return res.status(400).json({ error: 'Invalid or unrecognized password reset token.' });
+  }
+  if (memReset.usedAt) {
+    return res.status(400).json({ error: 'This password reset token has already been used.' });
+  }
+  if (memReset.expiresAt < Date.now()) {
+    return res.status(400).json({ error: 'This password reset token has expired.' });
+  }
+
+  const memUser = MEMORY_USERS.find((u) => u.id === memReset.userId);
+  if (!memUser) {
+    return res.status(400).json({ error: 'Account associated with this reset token was not found.' });
+  }
+
+  const pwHash = await bcrypt.hash(newPassword, 10);
+  memUser.passwordHash = pwHash;
+  const nowIso = new Date().toISOString();
+  memReset.usedAt = nowIso;
+  for (const r of MEMORY_PASSWORD_RESETS.values()) {
+    if (r.userId === memUser.id && !r.usedAt) {
+      r.usedAt = nowIso;
+    }
+  }
+  for (const sess of MEMORY_SESSIONS.values()) {
+    if (sess.userId === memUser.id) {
+      sess.revoked = true;
+    }
+  }
+
+  logAudit(memUser.id, 'auth.password_reset_success', 'Password reset completed; active sessions revoked');
+
+  return res.json({
+    ok: true,
+    message: 'Your password has been updated successfully. You can now log in.',
+  });
+}
+
+app.post('/api/auth/reset', handleResetPassword);
+app.post('/api/auth/reset-password', handleResetPassword);
+
+app.get('/api/auth/reset/validate', async (req: Request, res: Response) => {
+  const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  if (!rawToken) {
+    return res.status(400).json({
+      ok: false,
+      valid: false,
+      reason: 'missing',
+      error: 'Reset token is required.',
+    });
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+  if (isDbConfigured) {
+    try {
+      const rRes = await query<{ expires_at: string; used_at: string | null }>(
+        'SELECT expires_at, used_at FROM password_resets WHERE token_hash = $1 LIMIT 1',
+        [tokenHash]
+      );
+      if (rRes.rows.length === 0) {
+        return res.status(400).json({
+          ok: false,
+          valid: false,
+          reason: 'invalid',
+          error: 'Invalid or unrecognized password reset token.',
+        });
+      }
+      const row = rRes.rows[0];
+      if (row.used_at) {
+        return res.status(400).json({
+          ok: false,
+          valid: false,
+          reason: 'used',
+          error: 'This password reset token has already been used.',
+        });
+      }
+      if (new Date(row.expires_at).getTime() < Date.now()) {
+        return res.status(400).json({
+          ok: false,
+          valid: false,
+          reason: 'expired',
+          error: 'This password reset token has expired.',
+        });
+      }
+      return res.json({ ok: true, valid: true });
+    } catch {
+      return res.status(500).json({
+        ok: false,
+        valid: false,
+        reason: 'server_error',
+        error: 'Unable to validate password reset token.',
+      });
+    }
+  }
+
+  const memReset = MEMORY_PASSWORD_RESETS.get(tokenHash);
+  if (!memReset) {
+    return res.status(400).json({
+      ok: false,
+      valid: false,
+      reason: 'invalid',
+      error: 'Invalid or unrecognized password reset token.',
+    });
+  }
+  if (memReset.usedAt) {
+    return res.status(400).json({
+      ok: false,
+      valid: false,
+      reason: 'used',
+      error: 'This password reset token has already been used.',
+    });
+  }
+  if (memReset.expiresAt < Date.now()) {
+    return res.status(400).json({
+      ok: false,
+      valid: false,
+      reason: 'expired',
+      error: 'This password reset token has expired.',
+    });
+  }
+
+  return res.json({ ok: true, valid: true });
 });
 
-// Alias for /api/auth/reset-password
-app.post('/api/auth/reset-password', (req: Request, res: Response) => {
-  req.url = '/api/auth/reset';
-  return (app._router.handle as any)(req, res);
+app.post('/api/auth/change-password', requireAuth, async (req: Request, res: Response) => {
+  const user = (req as Request & { user: ServerUser }).user;
+  const { currentPassword, newPassword } = req.body || {};
+
+  if (!currentPassword || typeof currentPassword !== 'string' || !newPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Current password and new password are required.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+  }
+  if (newPassword.length > 1024) {
+    return res.status(400).json({ error: 'New password exceeds maximum permitted length.' });
+  }
+
+  if (!verifyPassword(currentPassword, user.passwordHash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  const pwHash = await bcrypt.hash(newPassword, 10);
+
+  if (isDbConfigured) {
+    try {
+      await query('UPDATE users SET password_hash = $1 WHERE id = $2', [pwHash, user.id]);
+    } catch (err) {
+      console.error('[Change Password DB Error]:', err);
+      return res.status(500).json({ error: 'Failed to update password.' });
+    }
+  }
+
+  const memUser = MEMORY_USERS.find((u) => u.id === user.id);
+  if (memUser) {
+    memUser.passwordHash = pwHash;
+  }
+
+  logAudit(user.id, 'user.password_change', 'Password updated from account settings');
+  return res.json({ ok: true, message: 'Password updated successfully.' });
 });
 
 /* -------------------------------------------------------------------------- */

@@ -15,9 +15,11 @@ declare global {
           theme?: 'light' | 'dark' | 'auto';
           size?: 'normal' | 'compact' | 'flexible';
           appearance?: 'always' | 'execute' | 'interaction-only';
+          execution?: 'render' | 'execute';
           retry?: 'auto' | 'never';
           'retry-interval'?: number;
           'refresh-expired'?: 'auto' | 'manual' | 'never';
+          'refresh-timeout'?: 'auto' | 'manual' | 'never';
           callback?: (token: string) => void;
           'expired-callback'?: () => void;
           'timeout-callback'?: () => void;
@@ -50,8 +52,19 @@ const TURNSTILE_SCRIPT_ID = 'cloudflare-turnstile-api-script';
 const TURNSTILE_SCRIPT_SRC =
   'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=__cfTurnstileOnLoad';
 
+// Maximum controlled automatic retries for transient 300xxx/600xxx challenge interruptions
+const MAX_TRANSIENT_AUTO_RETRIES = 2;
+
 const scriptLoadWaiters = new Set<() => void>();
 const reportedErrorCodes = new Set<string>();
+
+interface CachedTurnstileServerConfig {
+  siteKey: string | null;
+  configState: TurnstileConfigState;
+}
+
+let cachedServerConfig: CachedTurnstileServerConfig | null = null;
+let inflightConfigPromise: Promise<CachedTurnstileServerConfig | null> | null = null;
 
 function sanitizePublicKey(raw?: string | null): string | null {
   if (!raw) return null;
@@ -59,7 +72,19 @@ function sanitizePublicKey(raw?: string | null): string | null {
   return cleaned || null;
 }
 
-function describeTurnstileError(errorCode: string, hostname: string): {
+function isTransientTurnstileError(errorCode: string): boolean {
+  const code = errorCode.trim();
+  return (
+    code.startsWith('300') ||
+    code.startsWith('600') ||
+    code === '110600' ||
+    code === '110620' ||
+    code === '200010' ||
+    code === '200100'
+  );
+}
+
+export function describeTurnstileError(errorCode: string, hostname: string): {
   title: string;
   detail: string;
   isPermanentConfigError: boolean;
@@ -107,10 +132,11 @@ function describeTurnstileError(errorCode: string, hostname: string): {
     };
   }
 
-  if (code === '200010' || code === '200100') {
+  if (code === '200010' || code === '200100' || code === '200500') {
     return {
-      title: `Verification Clock or Cache Error (Error ${code})`,
-      detail: 'Please ensure your device clock is accurate and click Retry.',
+      title: `Challenge Network or Cache Interruption (Error ${code})`,
+      detail:
+        'Could not load the challenge from challenges.cloudflare.com. Check your connection or disable script/privacy blockers and click Retry.',
       isPermanentConfigError: false,
     };
   }
@@ -119,7 +145,7 @@ function describeTurnstileError(errorCode: string, hostname: string): {
     return {
       title: `Security Challenge Interrupted (Error ${code})`,
       detail:
-        'The Cloudflare challenge could not complete (this can happen if a browser extension blocks challenges.cloudflare.com or in a restricted preview frame). Please click Retry.',
+        'Cloudflare could not complete the browser security check after automatic retries. Please click Retry, or temporarily disable ad/privacy blockers (e.g. Brave Shields, uBlock) for challenges.cloudflare.com.',
       isPermanentConfigError: false,
     };
   }
@@ -162,19 +188,25 @@ export function TurnstileWidget({
     );
   })();
 
-  const [siteKey, setSiteKey] = useState<string | null>(envSiteKey);
-  const [configChecked, setConfigChecked] = useState<boolean>(false);
-  const [configState, setConfigState] = useState<TurnstileConfigState>({
-    enabled: Boolean(envSiteKey),
-    required: Boolean(envSiteKey),
-    misconfigured: false,
-    mode: envSiteKey ? 'enforced' : 'development-bypass',
-    lastErrorCode: null,
-  });
+  const [siteKey, setSiteKey] = useState<string | null>(() => cachedServerConfig?.siteKey ?? envSiteKey);
+  const [configChecked, setConfigChecked] = useState<boolean>(() => Boolean(cachedServerConfig));
+  const [configState, setConfigState] = useState<TurnstileConfigState>(() =>
+    cachedServerConfig
+      ? cachedServerConfig.configState
+      : {
+          enabled: Boolean(envSiteKey),
+          required: Boolean(envSiteKey),
+          misconfigured: false,
+          mode: envSiteKey ? 'enforced' : 'development-bypass',
+          lastErrorCode: null,
+        }
+  );
   const [scriptLoaded, setScriptLoaded] = useState<boolean>(() =>
     typeof window !== 'undefined' && Boolean(window.turnstile?.render)
   );
-  const [status, setStatus] = useState<'loading' | 'ready' | 'verified' | 'expired' | 'error'>('loading');
+  const [status, setStatus] = useState<'loading' | 'ready' | 'retrying' | 'verified' | 'expired' | 'error'>('loading');
+  const [retryAttempt, setRetryAttempt] = useState<number>(0);
+  const [compactMode, setCompactMode] = useState<boolean>(false);
   const [errorInfo, setErrorInfo] = useState<{
     code: string;
     title: string;
@@ -187,6 +219,7 @@ export function TurnstileWidget({
   const mountedKeyRef = useRef<string | null>(null);
   const autoRetryCountRef = useRef<number>(0);
   const autoRetryTimerRef = useRef<number | null>(null);
+  const lastResetKeyRef = useRef<number>(resetKey);
   const initialThemeRef = useRef<'light' | 'dark'>(resolvedTheme === 'light' ? 'light' : 'dark');
 
   const onVerifyRef = useRef(onVerify);
@@ -194,41 +227,66 @@ export function TurnstileWidget({
   onVerifyRef.current = onVerify;
   onConfigChangeRef.current = onConfigChange;
 
-  // 1. Fetch authoritative Turnstile configuration from backend
+  // 1. Fetch authoritative Turnstile configuration from backend (cached across SPA route transitions)
   useEffect(() => {
     let mounted = true;
+
+    if (cachedServerConfig) {
+      setSiteKey(cachedServerConfig.siteKey);
+      setConfigState(cachedServerConfig.configState);
+      setConfigChecked(true);
+      onConfigChangeRef.current?.(cachedServerConfig.configState);
+      return () => {
+        mounted = false;
+      };
+    }
+
     async function fetchConfig() {
       try {
-        const res = await api<{
-          ok: boolean;
-          turnstileSiteKey?: string | null;
-          turnstileEnabled?: boolean;
-          turnstileRequired?: boolean;
-          turnstileMode?: TurnstileConfigState['mode'];
-        }>('/api/auth/config');
+        if (!inflightConfigPromise) {
+          inflightConfigPromise = api<{
+            ok: boolean;
+            turnstileSiteKey?: string | null;
+            turnstileEnabled?: boolean;
+            turnstileRequired?: boolean;
+            turnstileMode?: TurnstileConfigState['mode'];
+          }>('/api/auth/config')
+            .then((res) => {
+              const serverSiteKey = sanitizePublicKey(res?.turnstileSiteKey);
+              const resolvedKey = serverSiteKey || envSiteKey || null;
+              const mode: TurnstileConfigState['mode'] =
+                res?.turnstileMode || (resolvedKey ? 'enforced' : 'development-bypass');
+              const misconfigured = mode === 'misconfigured';
+              const enabled = Boolean(resolvedKey) && !misconfigured;
+              const required = Boolean(res?.turnstileRequired ?? enabled);
 
-        if (!mounted) return;
+              const nextConfig: TurnstileConfigState = {
+                enabled,
+                required,
+                misconfigured,
+                mode,
+                lastErrorCode: null,
+              };
 
-        const serverSiteKey = sanitizePublicKey(res?.turnstileSiteKey);
-        const resolvedKey = serverSiteKey || envSiteKey || null;
-        const mode: TurnstileConfigState['mode'] =
-          res?.turnstileMode || (resolvedKey ? 'enforced' : 'development-bypass');
-        const misconfigured = mode === 'misconfigured';
-        const enabled = Boolean(resolvedKey) && !misconfigured;
-        const required = Boolean(res?.turnstileRequired ?? enabled);
+              const resolved: CachedTurnstileServerConfig = {
+                siteKey: resolvedKey,
+                configState: nextConfig,
+              };
+              cachedServerConfig = resolved;
+              return resolved;
+            })
+            .finally(() => {
+              inflightConfigPromise = null;
+            });
+        }
 
-        setSiteKey(resolvedKey);
+        const resolved = await inflightConfigPromise;
+        if (!mounted || !resolved) return;
 
-        const nextConfig: TurnstileConfigState = {
-          enabled,
-          required,
-          misconfigured,
-          mode,
-          lastErrorCode: null,
-        };
-        setConfigState(nextConfig);
+        setSiteKey(resolved.siteKey);
+        setConfigState(resolved.configState);
         setConfigChecked(true);
-        onConfigChangeRef.current?.(nextConfig);
+        onConfigChangeRef.current?.(resolved.configState);
       } catch {
         if (!mounted) return;
         const nextConfig: TurnstileConfigState = {
@@ -259,10 +317,13 @@ export function TurnstileWidget({
       return;
     }
 
+    // Defer notification by 0ms macrotask so Turnstile's internal Li() queue initialization completes first
     const onReady = () => {
-      if (window.turnstile?.render) {
-        setScriptLoaded(true);
-      }
+      window.setTimeout(() => {
+        if (window.turnstile?.render) {
+          setScriptLoaded(true);
+        }
+      }, 0);
     };
 
     scriptLoadWaiters.add(onReady);
@@ -271,7 +332,13 @@ export function TurnstileWidget({
       scriptLoadWaiters.forEach((fn) => fn());
     };
 
-    const existing = document.getElementById(TURNSTILE_SCRIPT_ID) as HTMLScriptElement | null;
+    // Match either our script ID or an upgraded script tag created by Turnstile's internal reloadApiJsRequest
+    const existing =
+      (document.getElementById(TURNSTILE_SCRIPT_ID) as HTMLScriptElement | null) ||
+      (document.querySelector(
+        'script[src*="challenges.cloudflare.com/turnstile/v0"]'
+      ) as HTMLScriptElement | null);
+
     const handleError = () => {
       setStatus('error');
       setErrorInfo({
@@ -284,6 +351,12 @@ export function TurnstileWidget({
     };
 
     if (existing) {
+      if (window.turnstile?.render) {
+        onReady();
+        return () => {
+          scriptLoadWaiters.delete(onReady);
+        };
+      }
       existing.addEventListener('load', onReady);
       existing.addEventListener('error', handleError);
       return () => {
@@ -298,7 +371,6 @@ export function TurnstileWidget({
     script.src = TURNSTILE_SCRIPT_SRC;
     script.async = true;
     script.defer = true;
-    script.onload = onReady;
     script.onerror = handleError;
     document.head.appendChild(script);
 
@@ -307,7 +379,7 @@ export function TurnstileWidget({
     };
   }, [siteKey]);
 
-  // 3. Render the Turnstile widget (guarded against duplicate initialization)
+  // 3. Render the Turnstile widget (guarded against duplicate initialization & zero-width flex collapse)
   const renderWidget = useCallback(
     (forceRecreate = false) => {
       if (
@@ -321,7 +393,8 @@ export function TurnstileWidget({
         return;
       }
 
-      const targetMountKey = `${siteKey}:${action}`;
+      const SafeAction = action.replace(/[^a-zA-Z0-9_-]/g, '') || 'auth';
+      const targetMountKey = `${siteKey}:${SafeAction}`;
       if (!forceRecreate && widgetIdRef.current && mountedKeyRef.current === targetMountKey) {
         return;
       }
@@ -348,8 +421,9 @@ export function TurnstileWidget({
         onVerifyRef.current(null);
 
         const availableWidth = wrapperRef.current?.clientWidth || 340;
-        const widgetSize: 'compact' | 'normal' = availableWidth < 310 ? 'compact' : 'normal';
-        const SafeAction = action.replace(/[^a-zA-Z0-9_-]/g, '') || 'auth';
+        const isCompact = availableWidth < 310;
+        setCompactMode(isCompact);
+        const widgetSize: 'compact' | 'normal' = isCompact ? 'compact' : 'normal';
 
         const id = window.turnstile.render(containerRef.current, {
           sitekey: siteKey,
@@ -357,18 +431,29 @@ export function TurnstileWidget({
           theme: initialThemeRef.current,
           size: widgetSize,
           appearance: 'always',
+          execution: 'render',
           retry: 'auto',
-          'retry-interval': 2500,
+          'retry-interval': 800,
           'refresh-expired': 'auto',
+          'refresh-timeout': 'auto',
           callback: (token: string) => {
+            if (autoRetryTimerRef.current) {
+              window.clearTimeout(autoRetryTimerRef.current);
+              autoRetryTimerRef.current = null;
+            }
             if (token && token.trim()) {
               autoRetryCountRef.current = 0;
+              setRetryAttempt(0);
               setStatus('verified');
               setErrorInfo(null);
               onVerifyRef.current(token.trim());
             }
           },
           'expired-callback': () => {
+            if (autoRetryTimerRef.current) {
+              window.clearTimeout(autoRetryTimerRef.current);
+              autoRetryTimerRef.current = null;
+            }
             setStatus('expired');
             setErrorInfo({
               code: 'EXPIRED',
@@ -378,6 +463,10 @@ export function TurnstileWidget({
             onVerifyRef.current(null);
           },
           'timeout-callback': () => {
+            if (autoRetryTimerRef.current) {
+              window.clearTimeout(autoRetryTimerRef.current);
+              autoRetryTimerRef.current = null;
+            }
             setStatus('expired');
             setErrorInfo({
               code: '110600',
@@ -387,41 +476,64 @@ export function TurnstileWidget({
             onVerifyRef.current(null);
           },
           'error-callback': (rawErrorCode?: string | number) => {
-            const code = rawErrorCode !== undefined && rawErrorCode !== null ? String(rawErrorCode).trim() : 'unknown';
+            const code =
+              rawErrorCode !== undefined && rawErrorCode !== null ? String(rawErrorCode).trim() : 'unknown';
             const hostname = typeof window !== 'undefined' ? window.location.hostname : 'unknown';
             const described = describeTurnstileError(code, hostname);
 
-            console.warn(
-              `[Turnstile] Widget error code: ${code} (hostname: ${hostname}, action: ${SafeAction})`
-            );
-            reportClientDiagnostic(code, SafeAction, hostname);
+            onVerifyRef.current(null);
 
-            // Auto-retry once on transient client/challenge errors (300xxx / 600xxx)
-            if (
-              !described.isPermanentConfigError &&
-              (code.startsWith('300') || code.startsWith('600')) &&
-              autoRetryCountRef.current < 1
-            ) {
-              autoRetryCountRef.current += 1;
-              autoRetryTimerRef.current = window.setTimeout(() => {
-                if (widgetIdRef.current && window.turnstile) {
-                  try {
-                    window.turnstile.reset(widgetIdRef.current);
-                    return;
-                  } catch {
-                    // Fall through to full error display
-                  }
-                }
-              }, 900);
+            if (autoRetryTimerRef.current) {
+              window.clearTimeout(autoRetryTimerRef.current);
+              autoRetryTimerRef.current = null;
             }
 
+            // Cooperative controlled retry for transient client/challenge interruptions (e.g. 300010, 600010)
+            // Let Cloudflare's native retry: 'auto' execute its failure_retry with the rcV recovery token,
+            // without interrupting it mid-flight with a premature manual reset.
+            if (
+              !described.isPermanentConfigError &&
+              isTransientTurnstileError(code) &&
+              autoRetryCountRef.current < MAX_TRANSIENT_AUTO_RETRIES
+            ) {
+              autoRetryCountRef.current += 1;
+              const currentAttempt = autoRetryCountRef.current;
+              setRetryAttempt(currentAttempt);
+              setStatus('retrying');
+              setErrorInfo(null);
+
+              // Safety watchdog (18s): only if the iframe completely stalls without firing either
+              // callback or error-callback after Cloudflare's native failure_retry window.
+              autoRetryTimerRef.current = window.setTimeout(() => {
+                autoRetryTimerRef.current = null;
+                reportClientDiagnostic(code, SafeAction, hostname);
+                setRetryAttempt(0);
+                setStatus('error');
+                setErrorInfo({
+                  code,
+                  title: described.title,
+                  detail: described.detail,
+                });
+              }, 18000);
+
+              // Returning true signals to Turnstile api.js that the callback handled logging
+              // while allowing api.js's built-in retry='auto' (H('failure_retry')) to run with rcV.
+              return true;
+            }
+
+            // Retries exhausted or permanent configuration error: record diagnostic and surface actionable message
+            console.warn(
+              `[Turnstile] Widget error code: ${code} (hostname: ${hostname}, action: ${SafeAction}, retriesExhausted: ${autoRetryCountRef.current})`
+            );
+            reportClientDiagnostic(code, SafeAction, hostname);
+            setRetryAttempt(0);
             setStatus('error');
             setErrorInfo({
               code,
               title: described.title,
               detail: described.detail,
             });
-            onVerifyRef.current(null);
+            return true;
           },
         });
 
@@ -463,9 +575,12 @@ export function TurnstileWidget({
     };
   }, []);
 
-  // 4. Reset widget when parent increments resetKey (e.g., after failed submit)
+  // 4. Reset widget only when parent actually increments resetKey (e.g., after failed submit)
   useEffect(() => {
-    if (resetKey === 0) return;
+    if (resetKey === 0 || resetKey === lastResetKeyRef.current) return;
+    lastResetKeyRef.current = resetKey;
+    autoRetryCountRef.current = 0;
+    setRetryAttempt(0);
     onVerifyRef.current(null);
     setErrorInfo(null);
     if (widgetIdRef.current && window.turnstile) {
@@ -481,7 +596,12 @@ export function TurnstileWidget({
   }, [resetKey, renderWidget]);
 
   const handleRetry = () => {
+    if (autoRetryTimerRef.current) {
+      window.clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
     autoRetryCountRef.current = 0;
+    setRetryAttempt(0);
     onVerifyRef.current(null);
     setErrorInfo(null);
     setStatus('ready');
@@ -490,7 +610,7 @@ export function TurnstileWidget({
         window.turnstile.reset(widgetIdRef.current);
         return;
       } catch {
-        // Fallback to full recreate
+        // Fall through to full widget recreate
       }
     }
     renderWidget(true);
@@ -551,15 +671,39 @@ export function TurnstileWidget({
 
   return (
     <div ref={wrapperRef} className="w-full space-y-2">
-      <div className="relative flex w-full min-h-[72px] flex-col items-center justify-center overflow-x-auto rounded-xl border border-[var(--color-line)] bg-[var(--color-raise)]/40 p-2">
+      <div className="relative flex w-full min-h-[76px] flex-col items-center justify-center overflow-x-auto rounded-xl border border-[var(--color-line)] bg-[var(--color-raise)]/40 p-2">
         {(!scriptLoaded || !configChecked) && status !== 'error' && (
-          <div className="flex items-center gap-2 py-3 text-xs text-[var(--color-muted)]">
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-[var(--color-raise)]/80 text-xs text-[var(--color-muted)]">
             <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--color-muted)] border-t-[var(--color-orchid)]" />
             <span>Loading Cloudflare Turnstile...</span>
           </div>
         )}
-        <div ref={containerRef} className="mx-auto min-h-[65px] flex items-center justify-center" />
+        {/* Explicit block dimensions prevent zero-width flex collapse (w:w:zs / unexpectedHidden) during Turnstile extraParams telemetry */}
+        <div
+          ref={containerRef}
+          className={`mx-auto block ${
+            compactMode ? 'w-[150px] min-h-[140px]' : 'w-[300px] max-w-full min-h-[65px]'
+          }`}
+        />
       </div>
+
+      {status === 'retrying' && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--color-line)] bg-[var(--color-raise)]/60 px-3.5 py-2 text-[11px] text-[var(--color-muted)]">
+          <div className="flex items-center gap-2">
+            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-[var(--color-muted)] border-t-[var(--color-orchid)]" />
+            <span>
+              Re-establishing security challenge (attempt {retryAttempt}/{MAX_TRANSIENT_AUTO_RETRIES})...
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="shrink-0 font-semibold text-[var(--color-orchid)] hover:underline cursor-pointer"
+          >
+            Retry now
+          </button>
+        </div>
+      )}
 
       {(status === 'expired' || status === 'error') && errorInfo && (
         <div

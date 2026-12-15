@@ -3,6 +3,7 @@ import { TcMonogram, IconArrow, IconCheck, IconFolder, IconBell } from '@/compon
 import { Button, Field, Input } from '@/components/ui';
 import { GoogleSignInButton } from '@/components/google-sign-in';
 import { TurnstileWidget, type TurnstileConfigState } from '@/components/turnstile-widget';
+import { InteractiveDotField } from '@/components/interactive-dot-field';
 import { useToast } from '@/components/toast';
 import { useI18n } from '@/lib/i18n';
 import { store } from '@/lib/store';
@@ -94,11 +95,13 @@ export function RegisterPage({ navigate }: RegisterPageProps) {
   };
 
   return (
-    <div className="relative mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-24">
+    <div className="relative flex min-h-[calc(100vh-76px)] items-center overflow-hidden">
+      <InteractiveDotField />
       {/* Background glow */}
       <div className="pointer-events-none absolute -top-16 right-1/4 h-[380px] w-[540px] rounded-full bg-blue-600/10 blur-[130px]" aria-hidden="true" />
 
-      <div className="grid items-center gap-10 sm:gap-12 lg:grid-cols-2">
+      <div className="relative z-10 mx-auto w-full max-w-6xl px-4 sm:px-6 py-12 lg:py-20">
+        <div className="grid items-center gap-10 sm:gap-12 lg:grid-cols-2">
         {/* Left Side: Value proposition */}
         <div>
           <button
@@ -277,6 +280,7 @@ export function RegisterPage({ navigate }: RegisterPageProps) {
               {t('navLogin')}
             </button>
           </p>
+        </div>
         </div>
       </div>
     </div>

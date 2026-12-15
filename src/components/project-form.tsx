@@ -34,13 +34,22 @@ const SERVICE_ICONS: Record<string, React.ComponentType<{ className?: string }>>
   'custom-demand': IconSpark,
 };
 
+export interface BriefPrefill {
+  what: string;
+  who: string;
+  when: string;
+  nonce: number;
+}
+
 export function ProjectForm({
   initialService,
+  prefillBrief,
   compact = false,
   onComplete,
   navigate,
 }: {
   initialService?: string;
+  prefillBrief?: BriefPrefill | null;
   compact?: boolean;
   onComplete?: (p: Project) => void;
   navigate?: (path: string) => void;
@@ -96,6 +105,15 @@ export function ProjectForm({
       setService(initialService);
     }
   }, [initialService]);
+
+  useEffect(() => {
+    if (!prefillBrief) return;
+    setForm((prev) => ({
+      ...prev,
+      title: prefillBrief.what ? `${prefillBrief.what}` : prev.title,
+      description: `I'm creating ${prefillBrief.what} for ${prefillBrief.who}, and I want it ${prefillBrief.when}.`,
+    }));
+  }, [prefillBrief]);
 
   const activeServiceMeta = SERVICE_DEFINITIONS.find((s) => s.slug === service) || SERVICE_DEFINITIONS[0];
 

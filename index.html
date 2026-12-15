@@ -1,43 +1,39 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="light">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>THE CREATORS — Build. Break. On Demand.</title>
-    <meta name="description" content="Premium technology and creative engineering studio delivering websites, applications, custom software, video editing, game mods, and graphic design on demand." />
+    <meta name="description" content="Creative engineering and digital production studio delivering websites, applications, custom software, video post-production, game mods, and graphic design on demand." />
     <meta property="og:title" content="THE CREATORS — Build. Break. On Demand." />
-    <meta property="og:description" content="Premium technology and creative engineering studio delivering websites, applications, custom software, video editing, game mods, and graphic design on demand." />
+    <meta property="og:description" content="Creative engineering and digital production studio delivering websites, applications, custom software, video post-production, game mods, and graphic design on demand." />
     <meta property="og:type" content="website" />
     <link rel="icon" type="image/svg+xml" href="/the-creators-logo.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&family=Plus+Jakarta+Sans:ital,wght@0,200..800;1,200..800&display=swap" rel="stylesheet" />
+    <link rel="preconnect" href="https://d2ol7oe51mr4n9.cloudfront.net" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     <script>
       (function() {
         try {
           var stored = localStorage.getItem('tc_theme');
-          var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-          if (stored === 'light') {
-            document.documentElement.classList.remove('dark');
-            document.documentElement.classList.add('light');
-          } else if (stored === 'dark') {
+          if (stored === 'dark') {
             document.documentElement.classList.add('dark');
             document.documentElement.classList.remove('light');
+          } else if (stored === 'system') {
+            var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            document.documentElement.classList.toggle('dark', systemDark);
+            document.documentElement.classList.toggle('light', !systemDark);
           } else {
-            if (systemDark) {
-              document.documentElement.classList.add('dark');
-              document.documentElement.classList.remove('light');
-            } else {
-              document.documentElement.classList.remove('dark');
-              document.documentElement.classList.add('light');
-            }
+            document.documentElement.classList.remove('dark');
+            document.documentElement.classList.add('light');
           }
         } catch (e) {}
       })();
     </script>
   </head>
-  <body class="bg-[#05050a] text-[#ecebf6] antialiased transition-colors duration-200">
+  <body class="bg-[#f2f0ec] text-[#0d0c0b] antialiased transition-colors duration-200">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

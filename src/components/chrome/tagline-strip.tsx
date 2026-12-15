@@ -10,7 +10,7 @@ export function TaglineStrip() {
     <div
       role="region"
       aria-label="Direct Agreement Tagline"
-      className="tagline-strip sticky top-16 z-40 w-full border-b border-[var(--color-line)] bg-[var(--color-abyss)]/95 backdrop-blur-md overflow-hidden py-1.5 sm:py-2 select-none"
+      className="tagline-strip sticky top-16 lg:top-[76px] z-40 w-full border-b border-[var(--color-line)] bg-[var(--color-abyss)]/95 backdrop-blur-md overflow-hidden py-1.5 select-none"
     >
       <div className={`relative mx-auto flex items-center overflow-hidden ${reduce ? 'min-h-[1.5rem] py-1' : 'h-6'}`}>
         {/* Soft edge gradient fades */}
@@ -24,41 +24,36 @@ export function TaglineStrip() {
         />
 
         {reduce ? (
-          <div className="mx-auto flex items-center justify-center gap-2.5 px-3 sm:px-4 text-center font-mono text-[10px] sm:text-xs text-[var(--color-ink)] leading-snug">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+          <div className="mx-auto flex items-center justify-center gap-2.5 px-3 sm:px-4 text-center font-mono text-[10px] sm:text-xs text-[var(--color-muted)] leading-snug">
             <span className="font-medium">{text}</span>
           </div>
         ) : (
           <div className="flex w-full overflow-hidden">
             {/* Track 1 */}
             <div className="flex shrink-0 items-center justify-around min-w-full gap-6 sm:gap-10 animate-tagline-marquee pr-6 sm:pr-10 whitespace-nowrap">
-              <span className="flex items-center gap-2 font-mono text-[11px] sm:text-xs font-medium text-[var(--color-ink)] whitespace-nowrap">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
-                <span className="whitespace-nowrap">{text}</span>
+              <span className="font-mono text-[11px] sm:text-xs font-medium text-[var(--color-muted)] whitespace-nowrap">
+                {text}
               </span>
-              <span className="text-[var(--color-orchid)]/60 text-xs select-none">✦</span>
-              <span className="flex items-center gap-2 font-mono text-[11px] sm:text-xs font-medium text-[var(--color-ink)] whitespace-nowrap">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
-                <span className="whitespace-nowrap">{text}</span>
+              <span className="text-[var(--color-violet)] text-xs select-none" aria-hidden="true">·</span>
+              <span className="font-mono text-[11px] sm:text-xs font-medium text-[var(--color-muted)] whitespace-nowrap">
+                {text}
               </span>
-              <span className="text-[var(--color-orchid)]/60 text-xs select-none">✦</span>
+              <span className="text-[var(--color-violet)] text-xs select-none" aria-hidden="true">·</span>
             </div>
 
-            {/* Track 2 (Clone for infinite seamless loop) */}
+            {/* Track 2 */}
             <div
               aria-hidden="true"
               className="flex shrink-0 items-center justify-around min-w-full gap-6 sm:gap-10 animate-tagline-marquee pr-6 sm:pr-10 whitespace-nowrap"
             >
-              <span className="flex items-center gap-2 font-mono text-[11px] sm:text-xs font-medium text-[var(--color-ink)] whitespace-nowrap">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
-                <span className="whitespace-nowrap">{text}</span>
+              <span className="font-mono text-[11px] sm:text-xs font-medium text-[var(--color-muted)] whitespace-nowrap">
+                {text}
               </span>
-              <span className="text-[var(--color-orchid)]/60 text-xs select-none">✦</span>
-              <span className="flex items-center gap-2 font-mono text-[11px] sm:text-xs font-medium text-[var(--color-ink)] whitespace-nowrap">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
-                <span className="whitespace-nowrap">{text}</span>
+              <span className="text-[var(--color-violet)] text-xs select-none">·</span>
+              <span className="font-mono text-[11px] sm:text-xs font-medium text-[var(--color-muted)] whitespace-nowrap">
+                {text}
               </span>
-              <span className="text-[var(--color-orchid)]/60 text-xs select-none">✦</span>
+              <span className="text-[var(--color-violet)] text-xs select-none">·</span>
             </div>
           </div>
         )}

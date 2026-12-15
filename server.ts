@@ -8,16 +8,16 @@ import { runMigrations } from './server/migrate.js';
 import { isDbConfigured, checkDbConnection } from './server/db.js';
 
 const isProduction = process.env.NODE_ENV === 'production';
-const PORT = Number(process.env.PORT) || Number(process.env.DEFAULT_APP_PORT) || 3000;
+// Prioritize DEFAULT_APP_PORT (3000 in AI Studio / Cloud Run where Nginx occupies PORT=8080)
+const PORT = Number(process.env.DEFAULT_APP_PORT) || Number(process.env.PORT) || 3000;
 
-async function bootstrap() {
-  console.info('====================================================');
-  console.info('   THE CREATORS — Unified Full-Stack Application');
-  console.info('   "Build. Break. On Demand."');
-  console.info('====================================================');
+async function initDatabaseInBackground() {
+  if (!isDbConfigured) {
+    console.info('[Database] DATABASE_URL is not set. Operating in resilient standalone mode.');
+    return;
+  }
 
-  // Verify and run database migrations safely
-  if (isDbConfigured) {
+  try {
     const conn = await checkDbConnection();
     if (conn.ok) {
       console.info('[Database] PostgreSQL connection established.');
@@ -27,9 +27,16 @@ async function bootstrap() {
     } else {
       console.warn('[Database] PostgreSQL is unreachable:', conn.message);
     }
-  } else {
-    console.info('[Database] DATABASE_URL is not set. Operating in resilient standalone mode.');
+  } catch (err) {
+    console.warn('[Database Init Warning]:', err instanceof Error ? err.message : String(err));
   }
+}
+
+async function bootstrap() {
+  console.info('====================================================');
+  console.info('   THE CREATORS — Unified Full-Stack Application');
+  console.info('   "Build. Break. On Demand."');
+  console.info('====================================================');
 
   if (!isProduction) {
     // Development mode: mount Vite dev server middlewares for live frontend compilation
@@ -62,6 +69,7 @@ async function bootstrap() {
     console.info(`[Server] Full-stack application listening on http://0.0.0.0:${PORT}`);
     console.info(`[Health] API Health: http://localhost:${PORT}/api/health`);
     console.info(`[Health] API Ready:  http://localhost:${PORT}/api/ready`);
+    void initDatabaseInBackground();
   });
 
   const shutdown = (signal: string) => {

@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { TcMonogram, IconArrow, IconCheck } from '@/components/icons';
 import { Button, Field, Input } from '@/components/ui';
 import { TurnstileWidget, type TurnstileConfigState } from '@/components/turnstile-widget';
+import { InteractiveDotField } from '@/components/interactive-dot-field';
 import { useToast } from '@/components/toast';
 import { useI18n } from '@/lib/i18n';
 import { store } from '@/lib/store';
@@ -20,6 +21,8 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [tokenInvalid, setTokenInvalid] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [turnstileConfig, setTurnstileConfig] = useState<TurnstileConfigState>({
@@ -29,16 +32,44 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
     mode: 'development-bypass',
   });
 
+  useEffect(() => {
+    if (tokenFromQuery) {
+      setToken(tokenFromQuery);
+      setErrorBanner(null);
+      setTokenInvalid(false);
+      let cancelled = false;
+      store.validateResetToken(tokenFromQuery).then((res) => {
+        if (cancelled) return;
+        if (!res.valid) {
+          setTokenInvalid(true);
+          setErrorBanner(res.error || 'This password reset link is invalid or has expired.');
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [tokenFromQuery]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setErrorBanner(null);
+
     if (!token.trim()) {
-      return push('error', 'Reset token is required.');
+      const msg = 'Reset token is required.';
+      setErrorBanner(msg);
+      return push('error', msg);
     }
     if (password !== confirm) {
-      return push('error', 'Passwords do not match.');
+      const msg = 'Passwords do not match.';
+      setErrorBanner(msg);
+      return push('error', msg);
     }
     if (password.length < 8) {
-      return push('error', 'Password must be at least 8 characters long.');
+      const msg = 'Password must be at least 8 characters long.';
+      setErrorBanner(msg);
+      return push('error', msg);
     }
     if (turnstileConfig.misconfigured) {
       return push('error', 'Security verification is misconfigured on the server.');
@@ -56,22 +87,34 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
       } else {
         setTurnstileToken(null);
         setTurnstileResetKey((k) => k + 1);
-        push('error', res.error || 'Password reset failed.');
+        const errMsg = res.error || 'Password reset failed.';
+        setErrorBanner(errMsg);
+        if (
+          errMsg.toLowerCase().includes('expired') ||
+          errMsg.toLowerCase().includes('already been used') ||
+          errMsg.toLowerCase().includes('invalid')
+        ) {
+          setTokenInvalid(true);
+        }
+        push('error', errMsg);
       }
     } catch {
       setTurnstileToken(null);
       setTurnstileResetKey((k) => k + 1);
-      push('error', 'Failed to update password.');
+      const fallbackErr = 'Failed to update password. Please try again.';
+      setErrorBanner(fallbackErr);
+      push('error', fallbackErr);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="relative flex min-h-[80vh] items-center justify-center px-5 py-16">
-      <div className="pointer-events-none absolute top-10 left-1/2 h-[360px] w-[620px] -translate-x-1/2 rounded-full bg-violet-600/12 blur-[120px]" aria-hidden="true" />
+    <div className="relative flex min-h-[calc(100vh-76px)] items-center justify-center overflow-hidden px-5 py-16">
+      <InteractiveDotField />
+      <div className="pointer-events-none absolute top-10 left-1/2 h-[360px] w-[620px] -translate-x-1/2 rounded-full bg-violet-600/10 blur-[120px]" aria-hidden="true" />
 
-      <div className="grad-border glass relative w-full max-w-md rounded-2xl p-8 sm:p-9">
+      <div className="grad-border glass relative z-10 w-full max-w-md rounded-2xl p-8 sm:p-9 shadow-2xl">
         <button
           type="button"
           onClick={() => navigate('/')}
@@ -113,13 +156,35 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+            {errorBanner && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 space-y-2"
+              >
+                <p>{errorBanner}</p>
+                {tokenInvalid && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/forgot-password')}
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--color-orchid)] hover:underline cursor-pointer"
+                  >
+                    <span>Request a new reset link</span>
+                    <IconArrow className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
             {!tokenFromQuery && (
               <Field label="Reset Token">
                 <Input
                   type="text"
-                  placeholder="Paste 32-character token"
+                  placeholder="Paste reset token"
                   value={token}
-                  onChange={(e) => setToken(e.target.value)}
+                  onChange={(e) => {
+                    setToken(e.target.value);
+                    setTokenInvalid(false);
+                  }}
                   required
                 />
               </Field>
@@ -134,6 +199,7 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
                 required
                 minLength={8}
                 autoFocus
+                disabled={tokenInvalid && Boolean(tokenFromQuery)}
               />
             </Field>
 
@@ -145,6 +211,7 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
                 onChange={(e) => setConfirm(e.target.value)}
                 required
                 minLength={8}
+                disabled={tokenInvalid && Boolean(tokenFromQuery)}
               />
             </Field>
 
@@ -159,7 +226,12 @@ export function ResetPasswordPage({ tokenFromQuery = '', navigate }: ResetPasswo
               type="submit"
               size="lg"
               loading={busy}
-              disabled={busy || turnstileConfig.misconfigured || (turnstileConfig.required && !turnstileToken)}
+              disabled={
+                busy ||
+                (tokenInvalid && Boolean(tokenFromQuery)) ||
+                turnstileConfig.misconfigured ||
+                (turnstileConfig.required && !turnstileToken)
+              }
               className="w-full mt-2"
             >
               <span>{t('updatePassword')}</span>

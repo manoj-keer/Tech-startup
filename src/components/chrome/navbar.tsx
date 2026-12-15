@@ -19,6 +19,9 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
   const [sessionUser, setSessionUser] = useState(store.getSessionUser());
   const [sessionChecked, setSessionChecked] = useState(store.isSessionChecked());
 
+  const isHomeHero = currentPath === '/' || currentPath === '/process' || currentPath === '/community';
+  const transparentOverHero = isHomeHero && !scrolled && !mobileMenuOpen;
+
   useEffect(() => {
     const unsub = store.subscribe(() => {
       setSessionUser(store.getSessionUser());
@@ -28,7 +31,7 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
   }, []);
 
   useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 20);
+    const onScroll = () => setScrolled(window.scrollY > 24);
     onScroll();
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
@@ -70,62 +73,77 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
   return (
     <header
       className={`fixed inset-x-0 top-0 z-50 transition-all duration-300 ${
-        scrolled || mobileMenuOpen
-          ? 'glass-strong border-b border-[var(--color-line)] shadow-sm'
-          : 'border-b border-transparent bg-transparent'
+        transparentOverHero
+          ? 'cr-chrome-bar border-b border-transparent'
+          : 'glass-strong border-b border-[var(--color-line)] shadow-sm'
       }`}
     >
-      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-3.5 sm:px-5 lg:px-8">
-        {/* Zone 1: Clickable TC Monogram + Brand */}
+      <div className={`mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8 ${
+        transparentOverHero ? 'h-12 lg:h-14' : 'h-16 lg:h-[76px]'
+      }`}>
+        {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={() => handleLinkClick('/')}
-          className="group flex items-center gap-2.5 sm:gap-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-violet)] rounded-lg p-1"
+          className="group flex items-center gap-2.5 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0d0c0b] rounded-lg py-1 min-w-0 shrink"
           aria-label="THE CREATORS Homepage"
         >
-          <TcMonogram className="h-8 w-8 sm:h-9 sm:w-9 transition-transform group-hover:scale-105 duration-200 shrink-0" />
+          <span className="cr-mark-star opacity-85 text-sm leading-none shrink-0" aria-hidden="true">
+            <TcMonogram className="h-7 w-7 sm:h-7 sm:w-7 transition-transform group-hover:scale-105 duration-200" />
+          </span>
           <div className="flex flex-col min-w-0">
-            <span className="font-display text-xs sm:text-sm font-bold tracking-[0.16em] sm:tracking-[0.2em] text-[var(--color-ink)] truncate">
+            <span
+              className={`font-display text-[15px] sm:text-base font-medium tracking-[-0.012em] leading-none whitespace-nowrap ${
+                transparentOverHero ? 'text-[#0d0c0b]' : 'text-[var(--color-ink)]'
+              }`}
+            >
               THE CREATORS
-            </span>
-            <span className="font-mono text-[8px] sm:text-[9px] uppercase tracking-[0.16em] sm:tracking-[0.22em] text-[var(--color-orchid)] truncate">
-              Build · Break · On Demand
             </span>
           </div>
         </button>
 
         {/* Zone 2: Navigation Links */}
         <nav className="hidden lg:flex items-center gap-6">
-          {navLinks.map((l) => (
-            <button
-              key={l.path}
-              type="button"
-              onClick={() => handleLinkClick(l.path)}
-              className={`text-sm font-medium transition cursor-pointer ${
-                currentPath === l.path
-                  ? 'text-[var(--color-orchid)] font-semibold'
-                  : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-              }`}
-            >
-              {l.label}
-            </button>
-          ))}
+          {navLinks.map((l) => {
+            const isActive = currentPath === l.path;
+            return (
+              <button
+                key={l.path}
+                type="button"
+                onClick={() => handleLinkClick(l.path)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`font-ui text-[14.5px] tracking-[-0.008em] transition-opacity cursor-pointer whitespace-nowrap shrink-0 pb-0.5 border-b ${
+                  isActive
+                    ? transparentOverHero
+                      ? 'border-[#0d0c0b] text-[#0d0c0b] font-medium opacity-100'
+                      : 'border-[var(--color-ink)] text-[var(--color-ink)] font-medium opacity-100'
+                    : transparentOverHero
+                      ? 'border-transparent text-[#0d0c0b] opacity-75 hover:opacity-100'
+                      : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                {l.label}
+              </button>
+            );
+          })}
         </nav>
 
         {/* Zone 3: Actions + Theme + Lang + Auth */}
-        <div className="hidden md:flex items-center gap-2.5">
+        <div className="hidden md:flex items-center gap-2.5 shrink-0">
           <LangToggle />
           <ThemeToggle />
 
           {sessionUser ? (
-            <div className="flex items-center gap-2 border-l border-[var(--color-line)] pl-3">
+            <div className={`flex items-center gap-2 border-l pl-3 ${
+              transparentOverHero ? 'border-[#0d0c0b]/15' : 'border-[var(--color-line)]'
+            }`}>
               {sessionUser.role === 'admin' && (
                 <button
                   type="button"
                   onClick={() => handleLinkClick('/admin')}
-                  className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 transition cursor-pointer"
+                  className="flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <IconShield className="h-3.5 w-3.5 text-amber-400" />
+                  <IconShield className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
                   <span>{t('navAdmin')}</span>
                 </button>
               )}
@@ -133,16 +151,24 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
               <button
                 type="button"
                 onClick={() => handleLinkClick('/dashboard')}
-                className="flex items-center gap-2 rounded-lg border border-[var(--color-violet)]/40 bg-[var(--color-violet)]/10 px-3 py-1.5 text-xs font-semibold text-[var(--color-orchid)] hover:bg-[var(--color-violet)]/20 transition cursor-pointer"
+                className={`flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  transparentOverHero
+                    ? 'border-[#0d0c0b]/25 bg-[#0d0c0b]/5 text-[#0d0c0b] hover:bg-[#0d0c0b]/10'
+                    : 'border-[var(--color-line)] bg-[var(--color-raise)] text-[var(--color-ink)] hover:border-[var(--color-line-highlight)]'
+                }`}
               >
-                <IconUser className="h-3.5 w-3.5" />
+                <IconUser className="h-3.5 w-3.5 text-[#D6523A]" />
                 <span>{t('navDashboard')}</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleLogout}
-                className="flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-raise)]/60 px-2.5 py-1.5 text-xs font-medium text-[var(--color-muted)] hover:text-rose-400 hover:border-rose-500/30 transition cursor-pointer"
+                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 font-mono text-[11px] uppercase tracking-wider hover:text-rose-500 hover:border-rose-500/30 transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  transparentOverHero
+                    ? 'border-[#0d0c0b]/15 bg-white/40 text-[#0d0c0b]/75'
+                    : 'border-[var(--color-line)] bg-[var(--color-raise)]/60 text-[var(--color-muted)]'
+                }`}
                 title={t('navLogout')}
                 aria-label={t('navLogout')}
               >
@@ -151,18 +177,28 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
               </button>
             </div>
           ) : sessionChecked ? (
-            <div className="flex items-center gap-2 border-l border-[var(--color-line)] pl-3">
+            <div className={`flex items-center gap-2 border-l pl-3 ${
+              transparentOverHero ? 'border-[#0d0c0b]/15' : 'border-[var(--color-line)]'
+            }`}>
               <button
                 type="button"
                 onClick={() => handleLinkClick('/login')}
-                className="px-3 py-1.5 text-xs font-semibold text-[var(--color-muted)] hover:text-[var(--color-ink)] transition cursor-pointer"
+                className={`px-2.5 py-1.5 font-ui text-[13.5px] font-medium tracking-[-0.008em] transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  transparentOverHero
+                    ? 'text-[#0d0c0b]/80 hover:text-[#0d0c0b]'
+                    : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+                }`}
               >
                 {t('navLogin')}
               </button>
               <button
                 type="button"
                 onClick={() => handleLinkClick('/register')}
-                className="rounded-lg border border-[var(--color-line)] bg-[var(--color-raise)] px-3 py-1.5 text-xs font-semibold text-[var(--color-ink)] hover:border-[var(--color-violet)] transition cursor-pointer"
+                className={`rounded-full border px-3.5 py-1.5 font-ui text-[13px] font-medium tracking-[-0.008em] transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  transparentOverHero
+                    ? 'border-[#0d0c0b]/20 bg-white/55 text-[#0d0c0b] hover:border-[#0d0c0b]/50'
+                    : 'border-[var(--color-line)] bg-[var(--color-raise)] text-[var(--color-ink)] hover:border-[var(--color-line-highlight)]'
+                }`}
               >
                 {t('navSignup')}
               </button>
@@ -174,34 +210,44 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
           <button
             type="button"
             onClick={() => handleLinkClick('/project')}
-            className="btn-grad flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-white shadow-md cursor-pointer ml-1"
+            className="cr-pill cr-nav-pill ml-1"
           >
             <span>{t('navStartProject')}</span>
-            <IconArrow className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* Mobile menu hamburger */}
+        {/* Mobile menu actions */}
         <div className="flex items-center gap-2 md:hidden">
-          <ThemeToggle />
+          <button
+            type="button"
+            onClick={() => handleLinkClick('/project')}
+            className="cr-pill cr-nav-pill"
+          >
+            <span>{t('navStartProject')}</span>
+          </button>
           <button
             type="button"
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className="rounded-lg p-2 text-[var(--color-ink)] hover:bg-[var(--color-raise)] transition"
+            className={`rounded-full p-2 transition min-h-[38px] min-w-[38px] flex items-center justify-center ${
+              transparentOverHero ? 'text-[#0d0c0b] hover:bg-[#0d0c0b]/10' : 'text-[var(--color-ink)] hover:bg-[var(--color-raise)]'
+            }`}
             aria-label="Toggle mobile menu"
           >
-            {mobileMenuOpen ? <IconX className="h-6 w-6" /> : <IconMenu className="h-6 w-6" />}
+            {mobileMenuOpen ? <IconX className="h-5 w-5" /> : <IconMenu className="h-5 w-5" />}
           </button>
         </div>
       </div>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="border-b border-[var(--color-line)] bg-[var(--color-panel)] px-5 py-5 shadow-2xl md:hidden animate-in slide-in-from-top duration-200">
-          <div className="flex items-center justify-between pb-4 border-b border-[var(--color-line)]">
-            <LangToggle />
+        <div className="border-b border-[var(--color-line)] bg-[var(--color-panel)] px-5 py-5 shadow-2xl md:hidden">
+          <div className="flex items-center justify-between gap-2 pb-4 border-b border-[var(--color-line)]">
+            <div className="flex items-center gap-2">
+              <LangToggle />
+              <ThemeToggle />
+            </div>
             {sessionUser && (
-              <span className="font-mono text-xs text-[var(--color-orchid)] truncate max-w-[180px]">
+              <span className="font-mono text-xs text-[var(--color-orchid)] truncate max-w-[140px]">
                 {sessionUser.name}
               </span>
             )}
@@ -213,7 +259,7 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
                 key={l.path}
                 type="button"
                 onClick={() => handleLinkClick(l.path)}
-                className="block w-full text-left rounded-lg px-3 py-2 text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-raise)]"
+                className="block w-full text-left rounded-lg px-3 py-2.5 font-ui text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-raise)]"
               >
                 {l.label}
               </button>
@@ -224,7 +270,7 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
             <button
               type="button"
               onClick={() => handleLinkClick('/project')}
-              className="btn-grad w-full py-3 rounded-xl text-center text-sm font-bold text-white shadow"
+              className="btn-grad w-full py-3 rounded-lg text-center font-ui text-sm font-bold uppercase tracking-[0.14em] text-white shadow"
             >
               {t('navStartProject')}
             </button>
@@ -236,7 +282,7 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
                     <button
                       type="button"
                       onClick={() => handleLinkClick('/admin')}
-                      className="flex-1 py-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-center text-xs font-semibold text-amber-300"
+                      className="flex-1 py-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-center font-mono text-xs text-amber-300"
                     >
                       {t('navAdmin')}
                     </button>
@@ -244,7 +290,7 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
                   <button
                     type="button"
                     onClick={() => handleLinkClick('/dashboard')}
-                    className="flex-1 py-2.5 rounded-xl border border-[var(--color-violet)] bg-[var(--color-violet)]/10 text-center text-xs font-semibold text-[var(--color-orchid)]"
+                    className="flex-1 py-2.5 rounded-xl border border-[#D6523A]/40 bg-[#D6523A]/15 text-center font-mono text-xs text-[var(--color-ink)]"
                   >
                     {t('navDashboard')}
                   </button>
@@ -252,7 +298,7 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="w-full py-2.5 rounded-xl border border-[var(--color-line)] text-center text-xs text-[var(--color-muted)] hover:text-rose-400"
+                  className="w-full py-2.5 rounded-xl border border-[var(--color-line)] text-center font-mono text-xs text-[var(--color-muted)] hover:text-rose-400"
                 >
                   {t('navLogout')}
                 </button>
@@ -262,14 +308,14 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
                 <button
                   type="button"
                   onClick={() => handleLinkClick('/login')}
-                  className="flex-1 py-2.5 rounded-xl border border-[var(--color-line)] text-center text-xs font-semibold text-[var(--color-ink)]"
+                  className="flex-1 py-2.5 rounded-xl border border-[var(--color-line)] text-center font-ui text-xs font-bold uppercase tracking-wider text-[var(--color-ink)]"
                 >
                   {t('navLogin')}
                 </button>
                 <button
                   type="button"
                   onClick={() => handleLinkClick('/register')}
-                  className="flex-1 py-2.5 rounded-xl bg-[var(--color-raise)] text-center text-xs font-semibold text-[var(--color-orchid)]"
+                  className="flex-1 py-2.5 rounded-xl bg-[var(--color-raise)] text-center font-ui text-xs font-bold uppercase tracking-wider text-[#D6523A]"
                 >
                   {t('navSignup')}
                 </button>
@@ -281,4 +327,3 @@ export function Navbar({ currentPath, navigate }: NavbarProps) {
     </header>
   );
 }
-

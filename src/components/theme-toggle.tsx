@@ -17,7 +17,7 @@ const ThemeContext = createContext<ThemeContextType>({
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>(() => {
-    if (typeof window === 'undefined') return 'system';
+    if (typeof window === 'undefined') return 'light';
     try {
       const stored = localStorage.getItem('tc_theme') as ThemeMode;
       if (stored === 'light' || stored === 'dark' || stored === 'system') {
@@ -26,18 +26,21 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore
     }
-    return 'system';
+    return 'light';
   });
 
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof window === 'undefined') return 'dark';
+    if (typeof window === 'undefined') return 'light';
     try {
       const stored = localStorage.getItem('tc_theme') as ThemeMode;
       if (stored === 'light' || stored === 'dark') return stored;
-      const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
-      return prefersDark ? 'dark' : 'light';
+      if (stored === 'system') {
+        const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+        return prefersDark ? 'dark' : 'light';
+      }
+      return 'light';
     } catch {
-      return 'dark';
+      return 'light';
     }
   });
 

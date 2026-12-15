@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { TcMonogram, IconMail, IconArrow } from '@/components/icons';
+import { TcMonogram, IconMail, IconArrow, IconCheck } from '@/components/icons';
 import { Button, Field, Input } from '@/components/ui';
 import { TurnstileWidget, type TurnstileConfigState } from '@/components/turnstile-widget';
+import { InteractiveDotField } from '@/components/interactive-dot-field';
 import { useToast } from '@/components/toast';
 import { useI18n } from '@/lib/i18n';
 import { store } from '@/lib/store';
@@ -15,6 +16,9 @@ export function ForgotPasswordPage({ navigate }: ForgotPasswordPageProps) {
   const { t } = useI18n();
   const [email, setEmail] = useState('');
   const [busy, setBusy] = useState(false);
+  const [emailSent, setEmailSent] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [turnstileConfig, setTurnstileConfig] = useState<TurnstileConfigState>({
@@ -26,7 +30,11 @@ export function ForgotPasswordPage({ navigate }: ForgotPasswordPageProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email || !email.includes('@')) {
+    if (busy) return;
+    setErrorBanner(null);
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return push('error', 'Please enter a valid email address.');
     }
     if (turnstileConfig.misconfigured) {
@@ -38,30 +46,39 @@ export function ForgotPasswordPage({ navigate }: ForgotPasswordPageProps) {
 
     setBusy(true);
     try {
-      const res = await store.requestPasswordReset(email, turnstileToken);
+      const res = await store.requestPasswordReset(cleanEmail, turnstileToken);
       if (!res.success) {
         setTurnstileToken(null);
         setTurnstileResetKey((k) => k + 1);
-        push('error', res.error || 'Failed to generate reset link.');
+        const errMsg = res.error || 'Unable to send password reset email.';
+        setErrorBanner(errMsg);
+        push('error', errMsg);
         return;
       }
-      setTurnstileToken(null);
-      setTurnstileResetKey((k) => k + 1);
-      push('info', 'If that email is registered, reset instructions will arrive shortly. Check your inbox and spam folder.');
+
+      setEmailSent(true);
+      setStatusMessage(
+        res.message ||
+          'If an account with that email exists, a password reset link has been sent to your inbox.'
+      );
+      push('success', 'Password reset email dispatched if the address is registered.');
     } catch {
       setTurnstileToken(null);
       setTurnstileResetKey((k) => k + 1);
-      push('error', 'Failed to generate reset link.');
+      const fallbackErr = 'Unable to send password reset email. Please try again later.';
+      setErrorBanner(fallbackErr);
+      push('error', fallbackErr);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="relative flex min-h-[80vh] items-center justify-center px-5 py-16">
-      <div className="pointer-events-none absolute top-10 left-1/2 h-[360px] w-[620px] -translate-x-1/2 rounded-full bg-violet-600/12 blur-[120px]" aria-hidden="true" />
+    <div className="relative flex min-h-[calc(100vh-76px)] items-center justify-center overflow-hidden px-5 py-16">
+      <InteractiveDotField />
+      <div className="pointer-events-none absolute top-10 left-1/2 h-[360px] w-[620px] -translate-x-1/2 rounded-full bg-violet-600/10 blur-[120px]" aria-hidden="true" />
 
-      <div className="grad-border glass relative w-full max-w-md rounded-2xl p-8 sm:p-9">
+      <div className="grad-border glass relative z-10 w-full max-w-md rounded-2xl p-8 sm:p-9 shadow-2xl">
         <button
           type="button"
           onClick={() => navigate('/')}
@@ -90,35 +107,70 @@ export function ForgotPasswordPage({ navigate }: ForgotPasswordPageProps) {
           {t('resetPasswordSubtitle')}
         </p>
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <Field label={t('emailAddress')}>
-            <Input
-              type="email"
-              placeholder="you@company.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
+        {emailSent ? (
+          <div className="mt-6 space-y-4">
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-200">
+              <div className="flex items-center gap-2 font-semibold text-emerald-400">
+                <IconCheck className="h-4 w-4 shrink-0" />
+                <span>Reset Instructions Dispatched</span>
+              </div>
+              <p className="mt-1.5 leading-relaxed text-[var(--color-muted)]">
+                {statusMessage}
+              </p>
+              <p className="mt-2 text-[11px] text-[var(--color-muted)]">
+                Please check your inbox and spam folder. The single-use reset link expires in 1 hour.
+              </p>
+            </div>
+
+            <Button
+              type="button"
+              className="w-full"
+              onClick={() => navigate('/login')}
+            >
+              <span>Return to Login</span>
+              <IconArrow className="h-4 w-4" />
+            </Button>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+            {errorBanner && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                {errorBanner}
+              </div>
+            )}
+
+            <Field label={t('emailAddress')}>
+              <Input
+                type="email"
+                placeholder="you@company.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </Field>
+
+            <TurnstileWidget
+              action="forgot_password"
+              resetKey={turnstileResetKey}
+              onVerify={setTurnstileToken}
+              onConfigChange={setTurnstileConfig}
             />
-          </Field>
 
-          <TurnstileWidget
-            action="forgot_password"
-            resetKey={turnstileResetKey}
-            onVerify={setTurnstileToken}
-            onConfigChange={setTurnstileConfig}
-          />
-
-          <Button
-            type="submit"
-            size="lg"
-            loading={busy}
-            disabled={busy || turnstileConfig.misconfigured || (turnstileConfig.required && !turnstileToken)}
-            className="w-full mt-2"
-          >
-            <span>{t('sendResetLink')}</span>
-            {!busy && <IconArrow className="h-4 w-4" />}
-          </Button>
-        </form>
+            <Button
+              type="submit"
+              size="lg"
+              loading={busy}
+              disabled={busy || turnstileConfig.misconfigured || (turnstileConfig.required && !turnstileToken)}
+              className="w-full mt-2"
+            >
+              <span>{t('sendResetLink')}</span>
+              {!busy && <IconArrow className="h-4 w-4" />}
+            </Button>
+          </form>
+        )}
 
         <div className="mt-6 border-t border-[var(--color-line)] pt-5 text-center">
           <button
