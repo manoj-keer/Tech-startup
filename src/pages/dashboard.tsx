@@ -151,20 +151,17 @@ export function DashboardPage({ navigate, initialTab = 'overview' }: DashboardPa
     navigate('/');
   };
 
-  const handleProfileSave = (e: React.FormEvent) => {
+  const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
-    const ok = store.updateUserProfile(sessionUser.id, {
+    const result = await store.updateUserProfile(sessionUser.id, {
       name: profileForm.name,
       phone: profileForm.phone,
       age: profileForm.age ? Number(profileForm.age) : null,
     });
     setSavingProfile(false);
-    if (ok) {
-      push('success', 'Profile updated successfully.');
-    } else {
-      push('error', 'Failed to update profile.');
-    }
+    if (result.success) push('success', 'Profile updated successfully.');
+    else push('error', result.error || 'Failed to update profile.');
   };
 
   const handlePasswordSave = async (e: React.FormEvent) => {
@@ -188,9 +185,10 @@ export function DashboardPage({ navigate, initialTab = 'overview' }: DashboardPa
     }
   };
 
-  const handleMarkAllRead = () => {
-    store.markAllNotificationsRead(sessionUser.id);
-    push('success', 'All notifications marked as read.');
+  const handleMarkAllRead = async () => {
+    const ok = await store.markAllNotificationsRead(sessionUser.id);
+    if (ok) push('success', 'All notifications marked as read.');
+    else push('error', 'Unable to update notifications.');
   };
 
   const TABS = [

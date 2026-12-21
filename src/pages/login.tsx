@@ -8,6 +8,19 @@ import { useToast } from '@/components/toast';
 import { useI18n } from '@/lib/i18n';
 import { store } from '@/lib/store';
 
+function safePostLoginPath(fallback: string): string {
+  if (typeof window === 'undefined') return fallback;
+  const next = new URLSearchParams(window.location.search).get('next');
+  if (!next || !next.startsWith('/') || next.startsWith('//') || next.includes('\\')) return fallback;
+  try {
+    const destination = new URL(next, window.location.origin);
+    if (destination.origin !== window.location.origin) return fallback;
+    return `${destination.pathname}${destination.search}${destination.hash}`;
+  } catch {
+    return fallback;
+  }
+}
+
 interface LoginPageProps {
   navigate: (path: string) => void;
   isAdminLogin?: boolean;
@@ -19,6 +32,8 @@ export function LoginPage({ navigate, isAdminLogin = false }: LoginPageProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
+  const [resendBusy, setResendBusy] = useState(false);
+  const [showResend, setShowResend] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [turnstileConfig, setTurnstileConfig] = useState<TurnstileConfigState>({
@@ -67,14 +82,11 @@ export function LoginPage({ navigate, isAdminLogin = false }: LoginPageProps) {
           return;
         }
         push('success', `Welcome back, ${res.user.name.split(' ')[0]}.`);
-        if (res.user.role === 'admin') {
-          navigate('/admin');
-        } else {
-          navigate('/dashboard');
-        }
+        navigate(safePostLoginPath(res.user.role === 'admin' ? '/admin' : '/dashboard'));
       } else {
         setTurnstileToken(null);
         setTurnstileResetKey((k) => k + 1);
+        setShowResend(res.code === 'EMAIL_VERIFICATION_REQUIRED');
         push('error', res.error || 'Invalid email or password.');
       }
     } catch {
@@ -84,6 +96,14 @@ export function LoginPage({ navigate, isAdminLogin = false }: LoginPageProps) {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleResend = async () => {
+    setResendBusy(true);
+    const result = await store.resendVerification(email);
+    setResendBusy(false);
+    if (result.success) push('success', result.message || 'If the account is unverified, a verification link may have been sent.');
+    else push('error', result.error || 'Unable to resend verification.');
   };
 
   return (
@@ -132,7 +152,7 @@ export function LoginPage({ navigate, isAdminLogin = false }: LoginPageProps) {
             <GoogleSignInButton
               onSuccess={() => {
                 const user = store.getSessionUser();
-                navigate(user?.role === 'admin' ? '/admin' : '/dashboard');
+                navigate(safePostLoginPath(user?.role === 'admin' ? '/admin' : '/dashboard'));
               }}
             />
             <div className="flex items-center gap-3 text-xs text-[var(--color-faint)]" aria-hidden="true">
@@ -186,6 +206,11 @@ export function LoginPage({ navigate, isAdminLogin = false }: LoginPageProps) {
         </form>
 
         <div className="mt-6 flex items-center justify-between text-xs text-[var(--color-muted)] border-t border-[var(--color-line)] pt-5">
+          {showResend && (
+            <button type="button" disabled={resendBusy} onClick={handleResend} className="text-[var(--color-orchid)] hover:underline cursor-pointer">
+              {resendBusy ? 'Sending…' : 'Resend verification'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => navigate('/forgot-password')}
