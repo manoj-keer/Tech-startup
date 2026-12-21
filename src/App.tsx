@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import { ThemeProvider } from '@/components/theme-toggle';
 import { I18nProvider } from '@/lib/i18n';
 import { ToastProvider } from '@/components/toast';
@@ -6,23 +6,24 @@ import { Navbar } from '@/components/chrome/navbar';
 import { Footer } from '@/components/chrome/footer';
 import { TaglineStrip } from '@/components/chrome/tagline-strip';
 
-// Pages
-import { HomePage } from '@/pages/home';
-import { ServicesPage } from '@/pages/services';
-import { ServiceDetailPage } from '@/pages/service-detail';
-import { ProjectIntakePage } from '@/pages/project-intake';
-import { ContactPage } from '@/pages/contact';
-import { LoginPage } from '@/pages/login';
-import { RegisterPage } from '@/pages/register';
-import { ForgotPasswordPage } from '@/pages/forgot-password';
-import { ResetPasswordPage } from '@/pages/reset-password';
-import { VerifyEmailPage } from '@/pages/verify-email';
-import { ClaimProjectPage } from '@/pages/claim-project';
-import { DashboardPage } from '@/pages/dashboard';
-import { AdminPage } from '@/pages/admin';
-import { ReferAndEarnPage } from '@/pages/refer-and-earn';
 import { trackReferralCode } from '@/lib/admin-api';
 import { store } from '@/lib/store';
+
+// Load pages on demand so the initial bundle does not include every route.
+const HomePage = lazy(() => import('@/pages/home').then((module) => ({ default: module.HomePage })));
+const ServicesPage = lazy(() => import('@/pages/services').then((module) => ({ default: module.ServicesPage })));
+const ServiceDetailPage = lazy(() => import('@/pages/service-detail').then((module) => ({ default: module.ServiceDetailPage })));
+const ProjectIntakePage = lazy(() => import('@/pages/project-intake').then((module) => ({ default: module.ProjectIntakePage })));
+const ContactPage = lazy(() => import('@/pages/contact').then((module) => ({ default: module.ContactPage })));
+const LoginPage = lazy(() => import('@/pages/login').then((module) => ({ default: module.LoginPage })));
+const RegisterPage = lazy(() => import('@/pages/register').then((module) => ({ default: module.RegisterPage })));
+const ForgotPasswordPage = lazy(() => import('@/pages/forgot-password').then((module) => ({ default: module.ForgotPasswordPage })));
+const ResetPasswordPage = lazy(() => import('@/pages/reset-password').then((module) => ({ default: module.ResetPasswordPage })));
+const VerifyEmailPage = lazy(() => import('@/pages/verify-email').then((module) => ({ default: module.VerifyEmailPage })));
+const ClaimProjectPage = lazy(() => import('@/pages/claim-project').then((module) => ({ default: module.ClaimProjectPage })));
+const DashboardPage = lazy(() => import('@/pages/dashboard').then((module) => ({ default: module.DashboardPage })));
+const AdminPage = lazy(() => import('@/pages/admin').then((module) => ({ default: module.AdminPage })));
+const ReferAndEarnPage = lazy(() => import('@/pages/refer-and-earn').then((module) => ({ default: module.ReferAndEarnPage })));
 
 export default function App() {
   useEffect(() => {
@@ -174,7 +175,9 @@ export default function App() {
             {showChrome && <Navbar currentPath={currentPath} navigate={navigate} />}
             <main className={`overflow-x-clip ${showChrome && !isHomeRoute ? 'pt-16 lg:pt-[76px]' : ''}`}>
               {showTagline && <TaglineStrip />}
-              {renderContent()}
+              <Suspense fallback={<div role="status" className="flex min-h-[50vh] items-center justify-center text-sm text-[var(--color-muted)]">Loading…</div>}>
+                {renderContent()}
+              </Suspense>
             </main>
             {showChrome && <Footer navigate={navigate} />}
           </div>

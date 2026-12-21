@@ -22,12 +22,29 @@ function databaseSsl(connectionString) {
         ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA } : {}),
     };
 }
+function normalizeDatabaseUrl(connectionString) {
+    try {
+        const url = new URL(connectionString);
+        const sslMode = url.searchParams.get('sslmode')?.toLowerCase();
+        // pg currently treats these modes as verify-full. Make that behavior
+        // explicit so future pg/libpq semantics cannot silently weaken TLS.
+        if (sslMode && ['prefer', 'require', 'verify-ca'].includes(sslMode)) {
+            url.searchParams.set('sslmode', 'verify-full');
+            return url.toString();
+        }
+    }
+    catch {
+        // Preserve the original value so pg can report invalid configuration.
+    }
+    return connectionString;
+}
 let pool = null;
 if (isDbConfigured && rawDbUrl) {
     try {
+        const connectionString = normalizeDatabaseUrl(rawDbUrl);
         pool = new Pool({
-            connectionString: rawDbUrl,
-            ssl: databaseSsl(rawDbUrl),
+            connectionString,
+            ssl: databaseSsl(connectionString),
             max: 10,
             idleTimeoutMillis: 30000,
             connectionTimeoutMillis: 5000,
