@@ -61,7 +61,7 @@ export function ForgotPasswordPage({ navigate }: ForgotPasswordPageProps) {
         res.message ||
           'If an account with that email exists, a password reset link has been sent to your inbox.'
       );
-      push('success', 'Password reset email dispatched if the address is registered.');
+      push('success', 'Reset request received. If the address is registered, instructions may be sent.');
     } catch {
       setTurnstileToken(null);
       setTurnstileResetKey((k) => k + 1);
@@ -112,13 +112,13 @@ export function ForgotPasswordPage({ navigate }: ForgotPasswordPageProps) {
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-200">
               <div className="flex items-center gap-2 font-semibold text-emerald-400">
                 <IconCheck className="h-4 w-4 shrink-0" />
-                <span>Reset Instructions Dispatched</span>
+                <span>Reset Request Received</span>
               </div>
               <p className="mt-1.5 leading-relaxed text-[var(--color-muted)]">
                 {statusMessage}
               </p>
               <p className="mt-2 text-[11px] text-[var(--color-muted)]">
-                Please check your inbox and spam folder. The single-use reset link expires in 1 hour.
+                If the address is registered, check your inbox and spam folder. A single-use reset link expires in 1 hour; try again if it does not arrive.
               </p>
             </div>
 

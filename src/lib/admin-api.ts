@@ -115,8 +115,6 @@ export interface AdminPasswordResetResponse {
     email: string;
     name: string;
   };
-  resetToken: string;
-  resetPath: string;
   expiresInMinutes: number;
   message: string;
 }

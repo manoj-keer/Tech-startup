@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import 'express-async-errors';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
@@ -8,85 +9,111 @@ import nodemailer from 'nodemailer';
 import path from 'path';
 import fs from 'fs';
 import { OAuth2Client } from 'google-auth-library';
+import type { PoolClient } from 'pg';
 import { checkDbConnection, isDbConfigured, query, pool } from './db.js';
+import { rateLimit } from './http.js';
+import { referralSecretFromEnv } from './security-config.js';
 
 export const app = express();
 app.set('trust proxy', 1);
 
 // Security & Parsing Middlewares
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '6mb' }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
+app.use('/api/auth', rateLimit({ max: 120, scope: 'auth' }));
+app.use('/api/projects', rateLimit({ max: 120, scope: 'projects' }));
+app.use('/api/contact', rateLimit({ max: 20, scope: 'contact' }));
 app.use(cookieParser());
 
 // CORS configuration supporting development, preview, and separate Render/Vercel deployments
 const rawFrontendUrl = process.env.FRONTEND_URL?.trim();
 const rawAppUrl = process.env.APP_URL?.trim();
+const allowedOrigins = new Set<string>();
 
-const defaultAllowedOrigins = [
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'https://thecreators-studio.vercel.app',
-];
+function addAllowedOrigin(value?: string) {
+  if (!value) return;
+  try {
+    const parsed = new URL(value);
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password) {
+      allowedOrigins.add(parsed.origin);
+    }
+  } catch {
+    // Invalid environment configuration is ignored; startup documentation lists the required values.
+  }
+}
 
-if (rawFrontendUrl) defaultAllowedOrigins.push(rawFrontendUrl.replace(/\/$/, ''));
-if (rawAppUrl) defaultAllowedOrigins.push(rawAppUrl.replace(/\/$/, ''));
+addAllowedOrigin(rawFrontendUrl);
+// APP_URL was historically used for the public frontend. Keep explicit exact-origin compatibility.
+addAllowedOrigin(rawAppUrl);
+if (process.env.NODE_ENV !== 'production') {
+  ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173', 'http://127.0.0.1:5173']
+    .forEach(addAllowedOrigin);
+}
+// Production trusts only explicitly configured origins; never wildcard Vercel/Render hosts.
+
+function isAllowedOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.origin === origin && allowedOrigins.has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. server-to-server, curl, mobile)
-      if (!origin) return callback(null, true);
-
-      const isAllowed =
-        defaultAllowedOrigins.includes(origin) ||
-        origin.endsWith('.vercel.app') ||
-        origin.endsWith('.run.app') ||
-        origin.includes('localhost:') ||
-        origin.includes('127.0.0.1:');
-
-      if (isAllowed) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} not permitted by CORS.`));
+      // Non-browser server requests have no Origin. Browser requests must match exactly.
+      if (!origin || isAllowedOrigin(origin)) return callback(null, true);
+      return callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    exposedHeaders: ['Retry-After'],
+    optionsSuccessStatus: 204,
   }),
 );
 
-// CSRF Origin verification for state-changing authenticated endpoints
+// CSRF protection for cookie-authenticated state changes. Bearer-only API clients
+// remain supported; cookie requests must come from an explicitly allowed origin.
 function checkCsrf(req: Request, res: Response, next: NextFunction) {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+
+  const origin = req.headers.origin;
+  const referer = req.headers.referer;
+  const bearer = req.headers.authorization?.startsWith('Bearer ');
+
+  if (origin) {
+    if (!isAllowedOrigin(origin)) return res.status(403).json({ error: 'Cross-origin request rejected.' });
     return next();
   }
-
-  const origin = (req.headers.origin as string) || (req.headers.referer as string);
-  if (!origin) {
-    return next();
-  }
-
-  try {
-    const originHost = new URL(origin).origin;
-    const isAllowed =
-      defaultAllowedOrigins.includes(originHost) ||
-      originHost.endsWith('.vercel.app') ||
-      originHost.endsWith('.run.app') ||
-      originHost.includes('localhost:') ||
-      originHost.includes('127.0.0.1:');
-
-    if (!isAllowed) {
-      return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  const hasSessionCookie = Boolean(req.cookies?.tc_session);
+  // Bearer-only clients and origin-less public/server requests remain supported.
+  if (bearer && !hasSessionCookie) return next();
+  if (referer) {
+    try {
+      if (isAllowedOrigin(new URL(referer).origin)) return next();
+    } catch {
+      // Rejected below.
     }
-  } catch {
-    return res.status(403).json({ error: 'Invalid request origin.' });
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
-
-  next();
+  if (!hasSessionCookie) return next();
+  return res.status(403).json({ error: 'A valid request origin is required for cookie-authenticated requests.' });
 }
 app.use(checkCsrf);
+
+// Production must not silently turn a missing persistent store into demo/memory
+// authentication or successful writes. Public health/configuration remains available.
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  const path = req.originalUrl.split('?')[0];
+  const publicPaths = new Set(['/api/health', '/api/ready', '/api/services', '/api/auth/config']);
+  if (process.env.NODE_ENV === 'production' && (!isDbConfigured || !pool) && !publicPaths.has(path)) {
+    return res.status(503).json({ ok: false, error: 'Persistent storage is unavailable.' });
+  }
+  next();
+});
 
 // Session Cookie Name & Lifetime (30 days persistent session)
 const SESSION_COOKIE = 'tc_session';
@@ -100,9 +127,9 @@ const COMMISSION_RATE = 0.10; // Fixed 10% referral commission rate
 // Trusted administrator emails provisioned exclusively via server-side configuration
 // Rule: Public registration and Google Sign-In can NEVER grant admin privileges to an unverified email.
 export const TRUSTED_ADMIN_EMAILS: string[] = [
-  'thecreators.pvt.ltd@gmail.com',
   ...(process.env.ADMIN_EMAILS ? process.env.ADMIN_EMAILS.split(',').map((e) => e.trim().toLowerCase()) : []),
   ...(process.env.ADMIN_EMAIL ? [process.env.ADMIN_EMAIL.trim().toLowerCase()] : []),
+  ...(process.env.BOOTSTRAP_ADMIN_EMAIL ? [process.env.BOOTSTRAP_ADMIN_EMAIL.trim().toLowerCase()] : []),
 ].filter(Boolean);
 
 export interface ServerUser {
@@ -117,6 +144,7 @@ export interface ServerUser {
   googleId?: string | null;
   avatarUrl?: string | null;
   referralCode?: string | null;
+  emailVerified: boolean;
   createdAt: string;
   passwordHash: string;
 }
@@ -148,79 +176,21 @@ export interface ServerProject {
   updates: Array<{ id: string; authorName: string; authorRole: string; message: string; createdAt: string }>;
 }
 
-// In-Memory Fallback State (Active when DATABASE_URL is not configured or in transient state)
-const MEMORY_USERS: ServerUser[] = [
-  {
-    id: 'usr_admin_001',
-    name: 'The Creators Admin',
-    email: 'thecreators.pvt.ltd@gmail.com',
-    phone: '+91 98765 43210',
-    age: 28,
-    role: 'admin',
-    tokenBalance: 5000,
-    suspended: false,
-    googleId: null,
-    avatarUrl: null,
-    referralCode: 'TCR-ADMIN001',
-    createdAt: new Date(Date.now() - 90 * 86400000).toISOString(),
-    passwordHash: '$2b$10$FHDR5npUPT2UVLG5G.b7V.Hh3bRIxVk/hveSHMNpNYE6a6GQjYnn2',
-  },
-  {
-    id: 'usr_client_001',
-    name: 'Arjun Sharma',
-    email: 'client@thecreators.tech',
-    phone: '+91 98111 22334',
-    age: 26,
-    role: 'client',
-    tokenBalance: 150,
-    suspended: false,
-    googleId: null,
-    avatarUrl: null,
-    referralCode: 'TCR-ARJUN001',
-    createdAt: new Date(Date.now() - 30 * 86400000).toISOString(),
-    passwordHash: '$2b$10$7d3NSvQM6yMmTFvhBXchyeTtK5WbLbjHqc8dEyRXqe7ETi7kVk40O',
-  },
-];
+// Volatile state is only for local development. Production must fail closed
+// when PostgreSQL is unavailable rather than authenticating against memory data.
+const MEMORY_USERS: ServerUser[] = [];
+const MEMORY_PROJECTS: ServerProject[] = [];
+const MEMORY_LOGS: Array<{ id: string; actor: string; action: string; detail: string | null; createdAt: string }> = [];
+const MEMORY_CONTACT_INQUIRIES: Array<{ id: string; name: string; email: string; subject: string; message: string; createdAt: string }> = [];
+const MEMORY_NOTIFICATIONS: Array<{ id: string; userId: string; title: string; body: string; read: boolean; projectId?: string | null; createdAt: string }> = [];
 
-const MEMORY_PROJECTS: ServerProject[] = [
-  {
-    id: 'proj_001',
-    projectId: 'TCR-2026-N9X42A',
-    clientId: 'usr_client_001',
-    clientName: 'Arjun Sharma',
-    clientEmail: 'client@thecreators.tech',
-    service: 'website-development',
-    title: 'Enterprise Fintech Landing Architecture',
-    description: 'High-conversion, sub-second responsive marketing portal with interactive calculators and real-time lead capture.',
-    requirements: 'React, Next.js, WCAG AA compliance, custom brand typography, dynamic currency visualizer.',
-    budget: "Custom — Let's Discuss",
-    deadline: '2026-11-15',
-    status: 'in_progress',
-    progress: 65,
-    tokenCharged: 0,
-    createdAt: new Date(Date.now() - 14 * 86400000).toISOString(),
-    updatedAt: new Date(Date.now() - 1 * 86400000).toISOString(),
-    updates: [
-      {
-        id: 'upd_1',
-        authorName: 'The Creators Engineering',
-        authorRole: 'admin',
-        message: 'Sprint 2 completed: Interactive calculator component and responsive navigation tested on iOS/Android.',
-        createdAt: new Date(Date.now() - 1 * 86400000).toISOString(),
-      },
-    ],
-  },
-];
-
-const MEMORY_LOGS: Array<{ id: string; actor: string; action: string; detail: string | null; createdAt: string }> = [
-  {
-    id: 'log_001',
-    actor: 'System',
-    action: 'server.init',
-    detail: 'Full-stack Express backend initialized with health check and API endpoints',
-    createdAt: new Date().toISOString(),
-  },
-];
+interface MemoryProjectClaim {
+  projectId: string;
+  tokenHash: string;
+  expiresAt: number;
+  usedAt: string | null;
+}
+const MEMORY_PROJECT_CLAIMS = new Map<string, MemoryProjectClaim>();
 
 const MEMORY_SESSIONS = new Map<string, { sessionId: string; userId: string; expiresAt: number; revoked: boolean }>();
 
@@ -233,6 +203,14 @@ interface MemoryPasswordReset {
 }
 const MEMORY_PASSWORD_RESETS = new Map<string, MemoryPasswordReset>();
 
+interface MemoryEmailVerification {
+  userId: string;
+  tokenHash: string;
+  expiresAt: number;
+  usedAt: string | null;
+}
+const MEMORY_EMAIL_VERIFICATIONS = new Map<string, MemoryEmailVerification>();
+
 const EMAIL_FORMAT_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function isValidEmailAddress(email: string): boolean {
@@ -240,19 +218,49 @@ function isValidEmailAddress(email: string): boolean {
 }
 
 // Helper functions
-function hashPassword(plain: string): string {
-  return bcrypt.hashSync(plain, 10);
+async function hashPassword(plain: string): Promise<string> {
+  return bcrypt.hash(plain, 12);
 }
 
-function verifyPassword(plain: string, hash: string): boolean {
-  if (!plain || !hash || !hash.startsWith('$2')) {
-    return false;
-  }
+async function verifyPassword(plain: string, hash: string): Promise<boolean> {
+  if (!plain || !hash || !hash.startsWith('$2')) return false;
   try {
-    return bcrypt.compareSync(plain, hash);
+    return bcrypt.compare(plain, hash);
   } catch {
     return false;
   }
+}
+
+function validateProjectAttachments(value: unknown): { attachments: unknown[]; error?: string } {
+  if (value === undefined || value === null) return { attachments: [] };
+  if (!Array.isArray(value)) return { attachments: [], error: 'Attachments must be a list.' };
+  if (value.length > 3) return { attachments: [], error: 'Maximum 3 attachments allowed.' };
+  const attachments: unknown[] = [];
+  let totalSize = 0;
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return { attachments: [], error: 'Invalid attachment.' };
+    const item = entry as Record<string, unknown>;
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const size = Number(item.size);
+    const mime = typeof item.mime === 'string' ? item.mime.slice(0, 120) : 'application/octet-stream';
+    const data = typeof item.data === 'string' ? item.data : '';
+    if (!name || name.length > 255 || !Number.isFinite(size) || size < 0 || size > 1024 * 1024) {
+      return { attachments: [], error: 'Each attachment must be smaller than 1 MB and have a valid name.' };
+    }
+    if (data && (data.length > 1.5 * 1024 * 1024 || !data.startsWith('data:'))) {
+      return { attachments: [], error: 'Attachment data is invalid or too large.' };
+    }
+    if (data) {
+      const match = /^data:[^;]+;base64,([A-Za-z0-9+/=]+)$/.exec(data);
+      if (!match || Buffer.from(match[1], 'base64').length > 1024 * 1024) {
+        return { attachments: [], error: 'Attachment encoding is invalid.' };
+      }
+    }
+    totalSize += size;
+    if (totalSize > 3 * 1024 * 1024) return { attachments: [], error: 'Total attachment size exceeds 3 MB.' };
+    attachments.push({ name, size, mime, ...(data ? { data } : {}) });
+  }
+  return { attachments };
 }
 
 function generateProjectId(): string {
@@ -274,6 +282,7 @@ function logAudit(actor: string, action: string, detail: string | null = null) {
     createdAt: new Date().toISOString(),
   };
   MEMORY_LOGS.unshift(entry);
+  if (MEMORY_LOGS.length > 500) MEMORY_LOGS.length = 500;
   if (isDbConfigured) {
     query(
       'INSERT INTO audit_logs (id, actor, action, detail) VALUES ($1, $2, $3, $4)',
@@ -375,11 +384,10 @@ async function ensureUserReferralCode(user: ServerUser): Promise<string> {
 const FALLBACK_PROCESS_HMAC_SECRET = crypto.randomBytes(32).toString('hex');
 if (
   process.env.NODE_ENV === 'production' &&
-  !process.env.SESSION_SECRET &&
-  !process.env.JWT_SECRET
+  !referralSecretFromEnv()
 ) {
   console.warn(
-    '[Security Notice] SESSION_SECRET is not explicitly set; deriving referral HMAC signing key from environment configuration.'
+    '[Security Notice] No usable referral signing secret is configured; production startup will fail closed.'
   );
 }
 
@@ -400,11 +408,9 @@ function formatMoneyWithCurrency(amount: number, currency: string): string {
 }
 
 function getReferralHmacKey(): Buffer {
-  const secretSource =
-    process.env.SESSION_SECRET ||
-    process.env.JWT_SECRET ||
-    process.env.DATABASE_URL ||
-    FALLBACK_PROCESS_HMAC_SECRET;
+  const secretSource = referralSecretFromEnv() ||
+    (process.env.NODE_ENV === 'production' ? '' : FALLBACK_PROCESS_HMAC_SECRET);
+  if (!secretSource) throw new Error('A non-placeholder REFERRAL_HMAC_SECRET or SESSION_SECRET is required in production.');
   return crypto.createHash('sha256').update(`tcr_ref_v1:${secretSource}`).digest();
 }
 
@@ -473,6 +479,17 @@ function clearReferralCookie(res: Response, req?: Request) {
   });
 }
 
+function logServerError(context: string, error: unknown) {
+  const name = error instanceof Error ? error.name : 'UnknownError';
+  let code = '';
+  if (error && typeof error === 'object' && 'code' in error) {
+    code = String((error as { code?: unknown }).code || '')
+      .replace(/[^a-zA-Z0-9_.-]/g, '')
+      .slice(0, 80);
+  }
+  console.error(context, `${name}${code ? ` (${code})` : ''}`);
+}
+
 function maskEmail(email: string): string {
   const clean = String(email || '').trim();
   const [local, domain] = clean.split('@');
@@ -502,7 +519,8 @@ async function createUserSession(user: ServerUser, req: Request, res: Response):
         [sessionId, user.id, tokenHash, userAgent, ipAddress, expiresAt.toISOString()]
       );
     } catch (err) {
-      console.warn('[Session Storage Warning] DB session insert failed, falling back to memory session:', err);
+      if (process.env.NODE_ENV === 'production') throw err;
+      logServerError('[Session Storage Warning] Using development memory session after DB insert failure', err);
     }
   }
 
@@ -550,6 +568,7 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
         avatar_url: string | null;
         referral_code: string | null;
         created_at: string;
+        email_verified_at: string | null;
         password_hash: string;
       }>(
         `SELECT 
@@ -568,6 +587,7 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
            u.avatar_url,
            u.referral_code,
            u.created_at,
+           u.email_verified_at,
            u.password_hash
          FROM user_sessions s
          JOIN users u ON s.user_id = u.id
@@ -581,6 +601,7 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
         if (row.revoked) return null;
         if (new Date(row.expires_at).getTime() < Date.now()) return null;
         if (row.suspended) return null;
+        if (!row.email_verified_at && !row.google_id) return null;
 
         // Async touch session activity timestamp
         query('UPDATE user_sessions SET last_used_at = NOW() WHERE token_hash = $1', [tokenHash]).catch(() => {});
@@ -597,6 +618,7 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
           googleId: row.google_id,
           avatarUrl: row.avatar_url,
           referralCode: row.referral_code,
+          emailVerified: Boolean(row.email_verified_at || row.google_id),
           createdAt: new Date(row.created_at).toISOString(),
           passwordHash: row.password_hash,
         };
@@ -604,7 +626,8 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
       // Session token not found in PostgreSQL when DB query succeeded
       return null;
     } catch (err) {
-      console.warn('[Session Lookup Warning] DB query failed, falling back to memory check:', err);
+      if (process.env.NODE_ENV === 'production') return null;
+      logServerError('[Session Lookup Warning] Using development memory check after DB failure', err);
     }
   }
 
@@ -614,6 +637,7 @@ async function resolveAuthUser(req: Request): Promise<ServerUser | null> {
     if (memSession.revoked || memSession.expiresAt < Date.now()) return null;
     const user = MEMORY_USERS.find((u) => u.id === memSession.userId);
     if (!user || user.suspended) return null;
+    if (!user.emailVerified && !user.googleId) return null;
     return user;
   }
 
@@ -699,34 +723,50 @@ app.get('/api/services', (_req: Request, res: Response) => {
 /*                               CONTACT FORM                                 */
 /* -------------------------------------------------------------------------- */
 
-app.post('/api/contact', (req: Request, res: Response) => {
+app.post('/api/contact', rateLimit({ max: 5 }), async (req: Request, res: Response) => {
   const { name, email, subject, message, companyWebsite } = req.body || {};
+  if (companyWebsite) return res.json({ ok: true, message: 'Message received.' });
 
-  // Honeypot check
-  if (companyWebsite) {
-    return res.json({ ok: true, message: 'Message received.' });
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanSubject = typeof subject === 'string' ? subject.trim() : '';
+  const cleanMessage = typeof message === 'string' ? message.trim() : '';
+  if (cleanName.length < 2 || cleanName.length > 120) return res.status(400).json({ error: 'Please enter your name.' });
+  if (!isValidEmailAddress(cleanEmail)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (cleanSubject.length < 3 || cleanSubject.length > 255) return res.status(400).json({ error: 'Please enter a valid subject.' });
+  if (cleanMessage.length < 15 || cleanMessage.length > 10000) return res.status(400).json({ error: 'Message must be between 15 and 10000 characters.' });
+
+  const id = `cnt_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  if (isDbConfigured) {
+    try {
+      await query(
+        'INSERT INTO contact_inquiries (id, name, email, subject, message) VALUES ($1, $2, $3, $4, $5)',
+        [id, cleanName, cleanEmail, cleanSubject, cleanMessage],
+      );
+    } catch (error) {
+      logServerError('[Contact Persistence Error]', error);
+      return res.status(503).json({ ok: false, error: 'Your message could not be saved. Please try again later.' });
+    }
+  } else if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({ ok: false, error: 'Persistent storage is unavailable. Please try again later.' });
+  } else {
+    MEMORY_CONTACT_INQUIRIES.unshift({ id, name: cleanName, email: cleanEmail, subject: cleanSubject, message: cleanMessage, createdAt: new Date().toISOString() });
+    if (MEMORY_CONTACT_INQUIRIES.length > 500) MEMORY_CONTACT_INQUIRIES.length = 500;
   }
 
-  if (!name || typeof name !== 'string' || name.trim().length < 2) {
-    return res.status(400).json({ error: 'Please enter your name.' });
+  // Notify the configured support inbox when available; persistence is the success criterion.
+  const supportEmail = process.env.ADMIN_EMAIL?.trim() || process.env.SMTP_USER?.trim();
+  if (supportEmail && getSmtpConfig().configured) {
+    const notification = await deliverEmail(
+      supportEmail,
+      `New contact inquiry: ${cleanSubject}`,
+      `From: ${cleanName} <${cleanEmail}>\n\n${cleanMessage}`,
+      `<p>From: ${escapeHtml(cleanName)} &lt;${escapeHtml(cleanEmail)}&gt;</p><p>${escapeHtml(cleanMessage).replace(/\n/g, '<br>')}</p>`,
+    ).catch(() => ({ accepted: false }));
+    if (!notification.accepted) logAudit('System', 'contact.notification_failed', 'Inquiry persisted but support notification was not accepted');
   }
-  if (!email || typeof email !== 'string' || !email.includes('@')) {
-    return res.status(400).json({ error: 'Please enter a valid email address.' });
-  }
-  if (!subject || typeof subject !== 'string' || subject.trim().length < 3) {
-    return res.status(400).json({ error: 'Please enter a subject.' });
-  }
-  if (!message || typeof message !== 'string' || message.trim().length < 15) {
-    return res.status(400).json({ error: 'Please enter a message of at least 15 characters.' });
-  }
-
-  logAudit(email.trim().toLowerCase(), 'contact.inquiry', `Subject: ${subject.trim()}`);
-
-  return res.json({
-    ok: true,
-    message: 'Your inquiry has been received. Our team will get back to you within 24 hours.',
-    fallbackEmail: 'thecreators.pvt.ltd@gmail.com',
-  });
+  logAudit(maskEmail(cleanEmail), 'contact.inquiry_persisted', `Subject: ${cleanSubject}`);
+  return res.status(201).json({ ok: true, message: 'Your inquiry has been received. Our team will get back to you within 24 hours.' });
 });
 
 /* -------------------------------------------------------------------------- */
@@ -988,7 +1028,7 @@ async function verifyTurnstileToken(req: Request, res: Response, actionName: str
  * Records non-sensitive Cloudflare Turnstile widget error codes (e.g. 110200 hostname mismatch,
  * 110100 invalid sitekey, 300030 execution error) and hostname without logging tokens or secrets.
  */
-app.post('/api/auth/turnstile-diagnostic', (req: Request, res: Response) => {
+app.post('/api/auth/turnstile-diagnostic', rateLimit({ max: 20 }), (req: Request, res: Response) => {
   const rawCode = typeof req.body?.errorCode === 'string' ? req.body.errorCode : '';
   const rawAction = typeof req.body?.action === 'string' ? req.body.action : 'auth';
   const rawHostname = typeof req.body?.hostname === 'string' ? req.body.hostname : '';
@@ -1104,112 +1144,50 @@ function createSmtpTransporter(smtp: SmtpConfiguration) {
   });
 }
 
-function resolveResetFrontendOrigin(req: Request): string {
-  const candidates = [
-    typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '',
-    typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '',
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
+function configuredFrontendOrigin(): string {
+  const configured = process.env.FRONTEND_URL?.trim() || rawFrontendUrl ||
+    (process.env.NODE_ENV !== 'production' ? process.env.APP_URL?.trim() || rawAppUrl : '');
+  if (configured) {
     try {
-      const parsed = new URL(candidate).origin;
-      const isAllowed =
-        defaultAllowedOrigins.includes(parsed) ||
-        parsed.endsWith('.vercel.app') ||
-        parsed.endsWith('.run.app') ||
-        parsed.includes('localhost:') ||
-        parsed.includes('127.0.0.1:');
-      if (isAllowed) {
-        return parsed.replace(/\/+$/, '');
-      }
+      return new URL(configured).origin;
     } catch {
-      // Try next candidate
+      // Fall through to a safe local/default origin rather than trusting a request header.
     }
   }
-
-  const currentFrontendUrl = process.env.FRONTEND_URL?.trim() || rawFrontendUrl;
-  if (currentFrontendUrl) {
-    return currentFrontendUrl.replace(/\/+$/, '');
-  }
-  const currentAppUrl = process.env.APP_URL?.trim() || rawAppUrl;
-  if (currentAppUrl) {
-    return currentAppUrl.replace(/\/+$/, '');
-  }
-
-  const proto = isHttpsRequest(req) ? 'https' : 'http';
-  const host = req.get('host') || 'localhost:3000';
-  return `${proto}://${host}`.replace(/\/+$/, '');
+  if (process.env.NODE_ENV === 'production') throw new Error('FRONTEND_URL must be configured in production.');
+  return 'http://localhost:3000';
 }
 
-async function sendPasswordResetEmail(
-  toEmail: string,
-  recipientName: string,
-  resetUrl: string
+function resolveResetFrontendOrigin(): string {
+  // Never derive an emailed security link from Origin, Referer, or Host.
+  return configuredFrontendOrigin();
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[char] || char);
+}
+
+async function deliverEmail(
+  to: string,
+  subject: string,
+  text: string,
+  html: string,
 ): Promise<{ accepted: boolean; errorReason?: string }> {
   const smtp = getSmtpConfig();
-  if (!smtp.configured) {
-    return { accepted: false, errorReason: 'unconfigured' };
-  }
-
-  const safeName = (recipientName || 'Client').replace(/[<>]/g, '').trim() || 'Client';
-  const subject = 'Reset Your Password — THE CREATORS';
-  const textBody = [
-    `Hello ${safeName},`,
-    '',
-    'We received a request to reset the password for your THE CREATORS account.',
-    'Click or copy the single-use link below to set a new password (valid for 1 hour):',
-    '',
-    resetUrl,
-    '',
-    'If you did not request a password reset, you can safely ignore this email and your password will remain unchanged.',
-    '',
-    '— THE CREATORS Security Team',
-  ].join('\n');
-  const htmlBody = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 32px 24px; background-color: #0b0b14; color: #ecebf6; border-radius: 16px; border: 1px solid #232338;">
-      <div style="font-size: 12px; font-weight: 700; letter-spacing: 0.2em; color: #a855f7; text-transform: uppercase; margin-bottom: 16px;">
-        THE CREATORS — PASSWORD RECOVERY
-      </div>
-      <h2 style="margin: 0 0 12px; font-size: 22px; color: #ffffff;">Reset Your Password</h2>
-      <p style="font-size: 14px; line-height: 1.6; color: #b4b2c8; margin: 0 0 24px;">
-        Hello ${safeName}, we received a request to reset the password for your account. Use the button below to choose a new password. This single-use link expires in <strong>1 hour</strong>.
-      </p>
-      <div style="margin: 24px 0;">
-        <a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: linear-gradient(135deg, #7c3aed, #2563eb); color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; border-radius: 10px;">
-          Reset Password
-        </a>
-      </div>
-      <p style="font-size: 12px; line-height: 1.5; color: #8e8ca8; word-break: break-all; margin: 16px 0 0;">
-        Or copy and paste this URL into your browser:<br />
-        <a href="${resetUrl}" style="color: #a855f7;">${resetUrl}</a>
-      </p>
-      <hr style="border: 0; border-top: 1px solid #232338; margin: 24px 0;" />
-      <p style="font-size: 12px; color: #6c6a85; margin: 0;">
-        If you did not request a password reset, you can safely ignore this message. Your account remains secure.
-      </p>
-    </div>
-  `;
+  if (!smtp.configured) return { accepted: false, errorReason: 'unconfigured' };
 
   if (smtp.provider === 'resend' && smtp.apiKey) {
     try {
-      const resp = await fetch('https://api.resend.com/emails', {
+      const response = await fetch('https://api.resend.com/emails', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${smtp.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: smtp.from,
-          to: [toEmail],
-          subject,
-          text: textBody,
-          html: htmlBody,
-        }),
+        headers: { Authorization: `Bearer ${smtp.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: smtp.from, to: [to], subject, text, html }),
       });
-      if (resp.ok) {
-        return { accepted: true };
-      }
-      return { accepted: false, errorReason: `resend_http_${resp.status}` };
+      return response.ok
+        ? { accepted: true }
+        : { accepted: false, errorReason: `resend_http_${response.status}` };
     } catch {
       return { accepted: false, errorReason: 'resend_network_error' };
     }
@@ -1217,72 +1195,248 @@ async function sendPasswordResetEmail(
 
   if (smtp.provider === 'sendgrid' && smtp.apiKey) {
     try {
-      const fromEmailMatch = smtp.from.match(/<([^>]+)>/);
-      const fromEmail = fromEmailMatch ? fromEmailMatch[1].trim() : smtp.from.trim();
-      const resp = await fetch('https://api.sendgrid.com/v3/mail/send', {
+      const fromEmail = smtp.from.match(/<([^>]+)>/)?.[1] || smtp.from;
+      const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${smtp.apiKey}`,
-          'Content-Type': 'application/json',
-        },
+        headers: { Authorization: `Bearer ${smtp.apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          personalizations: [{ to: [{ email: toEmail }] }],
+          personalizations: [{ to: [{ email: to }] }],
           from: { email: fromEmail, name: 'THE CREATORS' },
           subject,
-          content: [
-            { type: 'text/plain', value: textBody },
-            { type: 'text/html', value: htmlBody },
-          ],
+          content: [{ type: 'text/plain', value: text }, { type: 'text/html', value: html }],
         }),
       });
-      if (resp.ok || resp.status === 202) {
-        return { accepted: true };
-      }
-      return { accepted: false, errorReason: `sendgrid_http_${resp.status}` };
+      return response.ok || response.status === 202
+        ? { accepted: true }
+        : { accepted: false, errorReason: `sendgrid_http_${response.status}` };
     } catch {
       return { accepted: false, errorReason: 'sendgrid_network_error' };
     }
   }
 
-  if (!smtp.host) {
-    return { accepted: false, errorReason: 'unconfigured' };
-  }
-
+  if (!smtp.host) return { accepted: false, errorReason: 'unconfigured' };
   try {
     const transporter = createSmtpTransporter(smtp);
-    const info = await transporter.sendMail({
-      from: smtp.from,
-      to: toEmail,
-      subject,
-      text: textBody,
-      html: htmlBody,
-    });
-
+    const info = await transporter.sendMail({ from: smtp.from, to, subject, text, html });
     const acceptedCount = Array.isArray(info?.accepted) ? info.accepted.length : 0;
-    if (acceptedCount > 0) {
-      return { accepted: true };
-    }
-    return { accepted: false, errorReason: 'recipient_rejected' };
-  } catch (err: unknown) {
-    const code =
-      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : 'smtp_error';
+    return acceptedCount > 0
+      ? { accepted: true }
+      : { accepted: false, errorReason: 'recipient_rejected' };
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : 'smtp_error';
     return { accepted: false, errorReason: code };
   }
 }
 
-async function verifySmtpConnection(): Promise<boolean> {
-  const smtp = getSmtpConfig();
-  if (!smtp.configured) return false;
-  if (smtp.provider === 'resend' || smtp.provider === 'sendgrid') {
-    return Boolean(smtp.apiKey);
-  }
-  if (!smtp.host) return false;
+async function sendPasswordResetEmail(
+  toEmail: string,
+  recipientName: string,
+  resetUrl: string,
+): Promise<{ accepted: boolean; errorReason?: string }> {
+  const safeName = escapeHtml(recipientName || 'Client');
+  const safeUrl = escapeHtml(resetUrl);
+  const subject = 'Reset Your Password — THE CREATORS';
+  const text = [
+    `Hello ${recipientName || 'Client'},`, '',
+    'We received a request to reset the password for your THE CREATORS account.',
+    'Use the single-use link below to choose a new password (valid for 1 hour):', '',
+    resetUrl, '',
+    'If you did not request this, your password will remain unchanged.',
+    '', '— THE CREATORS Security Team',
+  ].join('\n');
+  const html = `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px">
+    <h2>Reset Your Password</h2>
+    <p>Hello ${safeName}, use the single-use link below. It expires in 1 hour.</p>
+    <p><a href="${safeUrl}" style="display:inline-block;padding:12px 20px;background:#6d28d9;color:#fff;text-decoration:none">Reset Password</a></p>
+    <p style="word-break:break-all">${safeUrl}</p>
+    <p>If you did not request this, your password will remain unchanged.</p>
+  </div>`;
+  return deliverEmail(toEmail, subject, text, html);
+}
+
+async function sendEmailVerificationEmail(
+  toEmail: string,
+  recipientName: string,
+  verificationUrl: string,
+): Promise<{ accepted: boolean; errorReason?: string }> {
+  const safeName = escapeHtml(recipientName || 'there');
+  const safeUrl = escapeHtml(verificationUrl);
+  const subject = 'Verify Your Email — THE CREATORS';
+  const text = `Hello ${recipientName || 'there'},\n\nVerify your email to activate your THE CREATORS account:\n${verificationUrl}\n\nThis single-use link expires in 24 hours. If you did not create an account, ignore this message.`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px">
+    <h2>Verify Your Email</h2><p>Hello ${safeName}, confirm your email to activate your account.</p>
+    <p><a href="${safeUrl}" style="display:inline-block;padding:12px 20px;background:#6d28d9;color:#fff;text-decoration:none">Verify Email</a></p>
+    <p style="word-break:break-all">${safeUrl}</p><p>This single-use link expires in 24 hours.</p>
+  </div>`;
+  return deliverEmail(toEmail, subject, text, html);
+}
+
+async function sendEmailVerificationForUser(user: ServerUser): Promise<{ accepted: boolean; errorReason?: string }> {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const tokenId = `evt_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  const verificationUrl = `${configuredFrontendOrigin()}/verify-email?token=${encodeURIComponent(rawToken)}`;
+  let dbClient: PoolClient | null = null;
+  let transactionOpen = false;
+  let memoryChanged = false;
+  const previousMemory = new Map<string, string | null>();
+
+  const restoreMemory = () => {
+    if (!memoryChanged) return;
+    for (const [hash, usedAt] of previousMemory) {
+      const existing = MEMORY_EMAIL_VERIFICATIONS.get(hash);
+      if (existing) existing.usedAt = usedAt;
+    }
+    MEMORY_EMAIL_VERIFICATIONS.delete(tokenHash);
+  };
+
   try {
-    const transporter = createSmtpTransporter(smtp);
-    await transporter.verify();
-    return true;
-  } catch {
-    return false;
+    if (isDbConfigured) {
+      if (!pool) return { accepted: false, errorReason: 'database_unavailable' };
+      dbClient = await pool.connect();
+      await dbClient.query('BEGIN');
+      transactionOpen = true;
+      await dbClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`email-verification:${user.id}`]);
+      await dbClient.query('UPDATE email_verification_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [user.id]);
+      await dbClient.query(
+        'INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
+        [tokenId, user.id, tokenHash, expiresAt.toISOString()],
+      );
+    }
+
+    const now = new Date().toISOString();
+    for (const existing of MEMORY_EMAIL_VERIFICATIONS.values()) {
+      if (existing.userId === user.id && !existing.usedAt) {
+        previousMemory.set(existing.tokenHash, existing.usedAt);
+        existing.usedAt = now;
+      }
+    }
+    MEMORY_EMAIL_VERIFICATIONS.set(tokenHash, {
+      userId: user.id, tokenHash, expiresAt: expiresAt.getTime(), usedAt: null,
+    });
+    memoryChanged = true;
+
+    const result = await sendEmailVerificationEmail(user.email, user.name, verificationUrl);
+    if (dbClient && transactionOpen) {
+      if (result.accepted) {
+        await dbClient.query('COMMIT');
+      } else {
+        await dbClient.query('ROLLBACK');
+      }
+      transactionOpen = false;
+    }
+    if (!result.accepted) restoreMemory();
+    return result;
+  } catch (error) {
+    if (dbClient && transactionOpen) await dbClient.query('ROLLBACK').catch(() => {});
+    restoreMemory();
+    throw error;
+  } finally {
+    dbClient?.release();
+  }
+}
+
+interface ProjectClaimTarget {
+  id: string;
+  projectId: string;
+  clientEmail: string;
+  clientName: string;
+}
+
+async function sendProjectClaimEmail(
+  target: ProjectClaimTarget,
+  rawToken: string,
+): Promise<{ accepted: boolean; errorReason?: string }> {
+  const claimUrl = `${configuredFrontendOrigin()}/claim-project?token=${encodeURIComponent(rawToken)}`;
+  const safeName = escapeHtml(target.clientName || 'there');
+  const safeUrl = escapeHtml(claimUrl);
+  const subject = 'Claim Your Project Request — THE CREATORS';
+  const text = `Hello ${target.clientName || 'there'},\n\nUse this single-use link to claim project ${target.projectId} with the verified email ${target.clientEmail}:\n${claimUrl}\n\nThe link expires in 24 hours. Sign in with that email before opening it.`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px">
+    <h2>Claim Project ${escapeHtml(target.projectId)}</h2>
+    <p>Hello ${safeName}, use this single-use link to claim your project request.</p>
+    <p><a href="${safeUrl}" style="display:inline-block;padding:12px 20px;background:#6d28d9;color:#fff;text-decoration:none">Claim Project</a></p>
+    <p style="word-break:break-all">${safeUrl}</p>
+    <p>Sign in with ${escapeHtml(target.clientEmail)} before opening the link. It expires in 24 hours.</p>
+  </div>`;
+  return deliverEmail(target.clientEmail, subject, text, html);
+}
+
+async function issueProjectClaim(
+  target: ProjectClaimTarget,
+): Promise<{ accepted: boolean; errorReason?: string }> {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  let dbClient: PoolClient | null = null;
+  let transactionOpen = false;
+  let memoryChanged = false;
+  const previousMemory = new Map<string, string | null>();
+
+  const restoreMemory = () => {
+    if (!memoryChanged) return;
+    for (const [hash, usedAt] of previousMemory) {
+      const existing = MEMORY_PROJECT_CLAIMS.get(hash);
+      if (existing) existing.usedAt = usedAt;
+    }
+    MEMORY_PROJECT_CLAIMS.delete(tokenHash);
+  };
+
+  try {
+    if (isDbConfigured) {
+      if (!pool) return { accepted: false, errorReason: 'database_unavailable' };
+      dbClient = await pool.connect();
+      await dbClient.query('BEGIN');
+      transactionOpen = true;
+      await dbClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`project-claim:${target.id}`]);
+      const existing = await dbClient.query<{ client_id: string | null }>(
+        'SELECT client_id FROM projects WHERE id = $1 FOR UPDATE',
+        [target.id],
+      );
+      if (existing.rowCount !== 1 || existing.rows[0].client_id !== null) {
+        await dbClient.query('ROLLBACK');
+        transactionOpen = false;
+        return { accepted: false, errorReason: 'not_claimable' };
+      }
+      await dbClient.query(
+        `UPDATE projects SET claim_token_hash = $1, claim_expires_at = $2, claim_used_at = NULL
+         WHERE id = $3`,
+        [tokenHash, expiresAt.toISOString(), target.id],
+      );
+    }
+
+    const now = new Date().toISOString();
+    for (const existing of MEMORY_PROJECT_CLAIMS.values()) {
+      if (existing.projectId === target.id && !existing.usedAt) {
+        previousMemory.set(existing.tokenHash, existing.usedAt);
+        existing.usedAt = now;
+      }
+    }
+    MEMORY_PROJECT_CLAIMS.set(tokenHash, {
+      projectId: target.id, tokenHash, expiresAt: expiresAt.getTime(), usedAt: null,
+    });
+    memoryChanged = true;
+
+    const result = await sendProjectClaimEmail(target, rawToken);
+    if (dbClient && transactionOpen) {
+      if (result.accepted) {
+        await dbClient.query('COMMIT');
+      } else {
+        await dbClient.query('ROLLBACK');
+      }
+      transactionOpen = false;
+    }
+    if (!result.accepted) restoreMemory();
+    return result;
+  } catch (error) {
+    if (dbClient && transactionOpen) await dbClient.query('ROLLBACK').catch(() => {});
+    restoreMemory();
+    throw error;
+  } finally {
+    dbClient?.release();
   }
 }
 
@@ -1321,7 +1475,7 @@ app.get('/api/auth/config', (_req: Request, res: Response) => {
  * Validates official Google ID token credential, checks email_verified === true,
  * links or registers PostgreSQL user with 'client' role, and issues a 30-day persistent session.
  */
-app.post('/api/auth/google', async (req: Request, res: Response) => {
+app.post('/api/auth/google', rateLimit({ max: 10 }), async (req: Request, res: Response) => {
   const { credential } = req.body || {};
 
   if (!credential || typeof credential !== 'string') {
@@ -1345,8 +1499,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
     });
     payload = ticket.getPayload();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Invalid credential';
-    console.warn('[Google Auth] ID Token verification failed:', msg);
+    logServerError('[Google Auth] ID Token verification failed', err);
     return res.status(401).json({ error: 'Google ID token verification failed. The credential may be invalid or expired.' });
   }
 
@@ -1389,11 +1542,16 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
         google_id: string | null;
         avatar_url: string | null;
         created_at: string;
+        email_verified_at: string | null;
         password_hash: string;
       }>('SELECT * FROM users WHERE google_id = $1 LIMIT 1', [googleId]);
 
       if (byGoogle.rows.length > 0) {
         const row = byGoogle.rows[0];
+        if (row.email.trim().toLowerCase() !== cleanEmail) {
+          logAudit(maskEmail(cleanEmail), 'auth.google_identity_mismatch', 'Google subject email does not match the stored account email');
+          return res.status(403).json({ error: 'The Google identity email does not match this account.' });
+        }
         if (row.suspended) {
           logAudit(cleanEmail, 'auth.google_login_blocked', 'Suspended account attempted Google sign-in');
           return res.status(403).json({ error: 'This account has been suspended. Please contact support.' });
@@ -1405,7 +1563,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
           const isExplicitAdmin = TRUSTED_ADMIN_EMAILS.includes(cleanEmail);
           if (!isExplicitAdmin) {
             logAudit(cleanEmail, 'security.admin_elevation_blocked', 'Google identity has admin role in DB but email is not in TRUSTED_ADMIN_EMAILS; forcing client role');
-            console.warn(`[Security Alert] Non-whitelisted Google login attempted admin session: ${cleanEmail}`);
+            console.warn(`[Security Alert] Non-whitelisted Google login attempted admin session: ${maskEmail(cleanEmail)}`);
             validatedRole = 'client';
             await query("UPDATE users SET role = 'client' WHERE id = $1", [row.id]).catch(() => {});
           }
@@ -1428,6 +1586,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
           suspended: Boolean(row.suspended),
           googleId: row.google_id,
           avatarUrl: row.avatar_url,
+          emailVerified: Boolean(row.email_verified_at || row.google_id),
           createdAt: new Date(row.created_at).toISOString(),
           passwordHash: row.password_hash,
         };
@@ -1446,6 +1605,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
           google_id: string | null;
           avatar_url: string | null;
           created_at: string;
+          email_verified_at: string | null;
           password_hash: string;
         }>('SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail]);
 
@@ -1454,6 +1614,13 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
           if (row.suspended) {
             logAudit(cleanEmail, 'auth.google_login_blocked', 'Suspended account attempted Google sign-in');
             return res.status(403).json({ error: 'This account has been suspended. Please contact support.' });
+          }
+
+          // A verified email can link a new identity, but it must not silently
+          // replace a different Google identity already bound to the account.
+          if (row.google_id && row.google_id !== googleId) {
+            logAudit(maskEmail(cleanEmail), 'auth.google_identity_conflict', 'Account already has a different Google identity');
+            return res.status(403).json({ error: 'This account is already linked to a different Google identity.' });
           }
 
           // CRITICAL SECURITY RULE:
@@ -1474,7 +1641,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
 
           // Safely link Google identity
           await query(
-            'UPDATE users SET google_id = $1, avatar_url = COALESCE(avatar_url, $2) WHERE id = $3',
+            'UPDATE users SET google_id = $1, avatar_url = COALESCE(avatar_url, $2), email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $3',
             [googleId, avatarUrl, row.id]
           );
 
@@ -1494,6 +1661,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
             suspended: Boolean(row.suspended),
             googleId,
             avatarUrl: row.avatar_url || avatarUrl,
+            emailVerified: true,
             createdAt: new Date(row.created_at).toISOString(),
             passwordHash: row.password_hash,
           };
@@ -1506,8 +1674,8 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
           const referralCode = generateReferralCode(`${newUserId}:${cleanEmail}`);
 
           await query(
-            `INSERT INTO users (id, name, email, google_id, avatar_url, role, token_balance, suspended, password_hash, referral_code)
-             VALUES ($1, $2, $3, $4, $5, 'client', $6, false, $7, $8)`,
+            `INSERT INTO users (id, name, email, google_id, avatar_url, role, token_balance, suspended, password_hash, referral_code, email_verified_at)
+             VALUES ($1, $2, $3, $4, $5, 'client', $6, false, $7, $8, NOW())`,
             [newUserId, googleName, cleanEmail, googleId, avatarUrl, defaultTokens, unusablePasswordHash, referralCode]
           );
 
@@ -1529,6 +1697,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
             googleId,
             avatarUrl,
             referralCode,
+            emailVerified: true,
             createdAt: new Date().toISOString(),
             passwordHash: unusablePasswordHash,
           };
@@ -1536,7 +1705,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
         }
       }
     } catch (dbErr) {
-      console.error('[Google Auth DB Error]:', dbErr);
+      logServerError('[Google Auth DB Error]', dbErr);
       return res.status(500).json({ error: 'Database error processing Google authentication.' });
     }
   } else {
@@ -1552,6 +1721,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
         suspended: false,
         googleId,
         avatarUrl,
+        emailVerified: true,
         createdAt: new Date().toISOString(),
         passwordHash: `*GOOGLE_LOCKED*${crypto.randomBytes(32).toString('hex')}`,
       };
@@ -1560,7 +1730,11 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
       if (mem.suspended) {
         return res.status(403).json({ error: 'This account has been suspended. Please contact support.' });
       }
+      if (mem.googleId && mem.googleId !== googleId) {
+        return res.status(403).json({ error: 'This account is already linked to a different Google identity.' });
+      }
       mem.googleId = googleId;
+      mem.emailVerified = true;
       if (avatarUrl) mem.avatarUrl = avatarUrl;
     }
     user = mem;
@@ -1581,105 +1755,174 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/register', async (req: Request, res: Response) => {
+app.post('/api/auth/register', rateLimit({ max: 5 }), async (req: Request, res: Response) => {
   const { name, email, password, phone, age } = req.body || {};
-
   if (!name || typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 120) {
     return res.status(400).json({ error: 'Full name must be between 2 and 120 characters.' });
   }
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-  if (!isValidEmailAddress(cleanEmail)) {
-    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (!isValidEmailAddress(cleanEmail)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (!password || typeof password !== 'string' || password.length < 8 || password.length > 1024) {
+    return res.status(400).json({ error: 'Password must be between 8 and 1024 characters.' });
   }
-  if (!password || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-  }
-  if (password.length > 1024) {
-    return res.status(400).json({ error: 'Password exceeds maximum permitted length.' });
+  if (!(await verifyTurnstileToken(req, res, 'register'))) return;
+
+  const existing = isDbConfigured
+    ? await query('SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail])
+    : { rows: MEMORY_USERS.filter((user) => user.email.toLowerCase() === cleanEmail) };
+  if (existing.rows.length > 0) {
+    return res.status(409).json({ error: 'An account with this email already exists. Try logging in or resending verification.' });
   }
 
-  if (!(await verifyTurnstileToken(req, res, 'register'))) {
-    return;
-  }
-
-  let newUser: ServerUser;
+  const id = `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const pwHash = await hashPassword(password);
+  const referralCode = generateReferralCode(`${id}:${cleanEmail}`);
+  const newUser: ServerUser = {
+    id,
+    name: name.trim(),
+    email: cleanEmail,
+    phone: phone ? String(phone).trim().slice(0, 40) : null,
+    age: age && Number.isInteger(Number(age)) && Number(age) >= 0 && Number(age) <= 120 ? Number(age) : null,
+    role: 'client',
+    tokenBalance: 0,
+    suspended: false,
+    googleId: null,
+    avatarUrl: null,
+    referralCode,
+    emailVerified: false,
+    createdAt: new Date().toISOString(),
+    passwordHash: pwHash,
+  };
 
   if (isDbConfigured) {
-    try {
-      const existing = await query('SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail]);
-      if (existing.rows.length > 0) {
-        return res.status(409).json({ error: 'An account with this email already exists. Try logging in.' });
-      }
-
-      const id = `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-      const pwHash = hashPassword(password);
-      const defaultTokens = 0;
-      const referralCode = generateReferralCode(`${id}:${cleanEmail}`);
-
-      await query(
-        `INSERT INTO users (id, name, email, phone, age, role, token_balance, suspended, password_hash, referral_code)
-         VALUES ($1, $2, $3, $4, $5, 'client', $6, false, $7, $8)`,
-        [id, name.trim(), cleanEmail, phone ? String(phone).trim() : null, age ? Number(age) : null, defaultTokens, pwHash, referralCode]
-      );
-
-      newUser = {
-        id,
-        name: name.trim(),
-        email: cleanEmail,
-        phone: phone ? String(phone).trim() : null,
-        age: age ? Number(age) : null,
-        role: 'client',
-        tokenBalance: defaultTokens,
-        suspended: false,
-        googleId: null,
-        avatarUrl: null,
-        referralCode,
-        createdAt: new Date().toISOString(),
-        passwordHash: pwHash,
-      };
-    } catch (err) {
-      console.error('[Registration DB Error]:', err);
-      return res.status(500).json({ error: 'Database error registering account.' });
-    }
+    await query(
+      `INSERT INTO users (id, name, email, phone, age, role, token_balance, suspended, password_hash, referral_code)
+       VALUES ($1, $2, $3, $4, $5, 'client', 0, false, $6, $7)`,
+      [id, newUser.name, cleanEmail, newUser.phone, newUser.age, pwHash, referralCode],
+    );
   } else {
-    const existing = MEMORY_USERS.find((u) => u.email.toLowerCase() === cleanEmail);
-    if (existing) {
-      return res.status(409).json({ error: 'An account with this email already exists. Try logging in.' });
-    }
-
-    const id = `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const referralCode = generateReferralCode(`${id}:${cleanEmail}`);
-    newUser = {
-      id,
-      name: name.trim(),
-      email: cleanEmail,
-      phone: phone ? String(phone).trim() : null,
-      age: age ? Number(age) : null,
-      role: 'client',
-      tokenBalance: 0,
-      suspended: false,
-      googleId: null,
-      avatarUrl: null,
-      referralCode,
-      createdAt: new Date().toISOString(),
-      passwordHash: hashPassword(password),
-    };
     MEMORY_USERS.unshift(newUser);
   }
 
-  // Create persistent session
-  await createUserSession(newUser, req, res);
-  logAudit(maskEmail(cleanEmail), 'auth.register', 'New client registered');
+  let emailSent = false;
+  try {
+    const delivery = await sendEmailVerificationForUser(newUser);
+    emailSent = delivery.accepted;
+  } catch (error) {
+    logServerError('[Email Verification Error]', error);
+  }
+  logAudit(maskEmail(cleanEmail), 'auth.register_unverified', emailSent ? 'Verification email dispatched' : 'Verification email delivery failed');
 
-  const { passwordHash: _, ...publicUser } = newUser;
+  // No password hash, user profile, or authenticated session is returned here.
   return res.status(201).json({
     ok: true,
-    user: publicUser,
-    message: `Welcome aboard, ${newUser.name.split(' ')[0]}! Your account is active.`,
+    requiresEmailVerification: true,
+    emailSent,
+    message: emailSent
+      ? 'Account created. Check your inbox to verify your email before signing in.'
+      : 'Account created, but the verification email could not be sent. Use Resend verification after email service is configured.',
   });
 });
 
-app.post('/api/auth/login', async (req: Request, res: Response) => {
+app.post('/api/auth/verify-email', rateLimit({ max: 20 }), async (req: Request, res: Response) => {
+  const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  if (!rawToken || rawToken.length > 2048) return res.status(400).json({ error: 'A valid verification token is required.' });
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+  if (isDbConfigured && pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query<{ id: string; user_id: string; expires_at: string; used_at: string | null }>(
+        'SELECT id, user_id, expires_at, used_at FROM email_verification_tokens WHERE token_hash = $1 FOR UPDATE',
+        [tokenHash],
+      );
+      const token = result.rows[0];
+      if (!token || token.used_at || new Date(token.expires_at).getTime() < Date.now()) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: 'This verification link is invalid, used, or expired.' });
+      }
+      await client.query('UPDATE users SET email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $1', [token.user_id]);
+      await client.query('UPDATE email_verification_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [token.user_id]);
+      await client.query('COMMIT');
+      const memoryUser = MEMORY_USERS.find((user) => user.id === token.user_id);
+      if (memoryUser) memoryUser.emailVerified = true;
+      return res.json({ ok: true, message: 'Email verified. You can now sign in.' });
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      logServerError('[Email Verification DB Error]', error);
+      return res.status(500).json({ ok: false, error: 'Unable to verify email right now.' });
+    } finally {
+      client.release();
+    }
+  }
+
+  const token = MEMORY_EMAIL_VERIFICATIONS.get(tokenHash);
+  if (!token || token.usedAt || token.expiresAt < Date.now()) {
+    return res.status(400).json({ ok: false, error: 'This verification link is invalid, used, or expired.' });
+  }
+  token.usedAt = new Date().toISOString();
+  const user = MEMORY_USERS.find((candidate) => candidate.id === token.userId);
+  if (user) user.emailVerified = true;
+  return res.json({ ok: true, message: 'Email verified. You can now sign in.' });
+});
+
+app.post('/api/auth/resend-verification', rateLimit({ max: 5 }), async (req: Request, res: Response) => {
+  const cleanEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isValidEmailAddress(cleanEmail)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (!getSmtpConfig().configured) {
+    return res.status(503).json({ ok: false, error: 'Email service is unavailable. Please try again later.' });
+  }
+
+  let target: ServerUser | null = null;
+  try {
+    if (isDbConfigured) {
+      const result = await query<{
+        id: string; name: string; email: string; phone: string | null; age: number | null;
+        role: 'client' | 'admin'; token_balance: number; suspended: boolean; google_id: string | null;
+        avatar_url: string | null; referral_code: string | null; email_verified_at: string | null;
+        created_at: string; password_hash: string;
+      }>('SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail]);
+      const row = result.rows[0];
+      if (row) {
+        target = {
+          id: row.id, name: row.name, email: row.email, phone: row.phone, age: row.age, role: row.role,
+          tokenBalance: row.token_balance, suspended: row.suspended, googleId: row.google_id,
+          avatarUrl: row.avatar_url, referralCode: row.referral_code,
+          emailVerified: Boolean(row.email_verified_at || row.google_id),
+          createdAt: new Date(row.created_at).toISOString(), passwordHash: row.password_hash,
+        };
+      }
+    } else {
+      target = MEMORY_USERS.find((user) => user.email.toLowerCase() === cleanEmail) || null;
+    }
+  } catch (error) {
+    logServerError('[Resend Verification Lookup Error]', error);
+    return res.status(500).json({ ok: false, error: 'Unable to process the verification request right now.' });
+  }
+
+  if (target && !target.emailVerified && !target.suspended) {
+    try {
+      const delivery = await sendEmailVerificationForUser(target);
+      if (!delivery.accepted) {
+        logAudit(maskEmail(cleanEmail), 'auth.verification_email_failed', 'Verification email delivery failed');
+      }
+    } catch (error) {
+      logServerError('[Resend Verification Email Error]', error);
+      logAudit(maskEmail(cleanEmail), 'auth.verification_email_failed', 'Verification email delivery failed');
+    }
+  } else {
+    logAudit('System', 'auth.verification_noop', 'Verification request had no actionable unverified account');
+  }
+
+  // Do not reveal account existence or delivery success through this endpoint.
+  return res.json({
+    ok: true,
+    message: 'If an unverified account exists for that email, a verification link may have been sent. If you do not receive it, try again later.',
+  });
+});
+
+app.post('/api/auth/login', rateLimit({ max: 10 }), async (req: Request, res: Response) => {
   const { email, password } = req.body || {};
 
   if (typeof email !== 'string' || typeof password !== 'string') {
@@ -1720,6 +1963,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         avatar_url: string | null;
         referral_code: string | null;
         created_at: string;
+        email_verified_at: string | null;
         password_hash: string;
       }>('SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail]);
 
@@ -1729,10 +1973,17 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       }
 
       const row = result.rows[0];
-      const isMatch = verifyPassword(password, row.password_hash);
+      const isMatch = await verifyPassword(password, row.password_hash);
       if (!isMatch) {
         logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Incorrect password');
         return res.status(401).json({ error: 'Invalid email or password.' });
+      }
+
+      if (!row.email_verified_at && !row.google_id) {
+        return res.status(403).json({
+          error: 'Please verify your email before signing in. Check your inbox or request a new verification link.',
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+        });
       }
 
       if (row.suspended) {
@@ -1752,11 +2003,12 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         googleId: row.google_id,
         avatarUrl: row.avatar_url,
         referralCode: row.referral_code,
+        emailVerified: Boolean(row.email_verified_at || row.google_id),
         createdAt: new Date(row.created_at).toISOString(),
         passwordHash: row.password_hash,
       };
     } catch (err) {
-      console.error('[Login DB Error]:', err);
+      logServerError('[Login DB Error]', err);
       return res.status(500).json({ error: 'Database error processing login.' });
     }
   } else {
@@ -1765,10 +2017,13 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Account not found');
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
-    const isMatch = verifyPassword(password, memUser.passwordHash);
+    const isMatch = await verifyPassword(password, memUser.passwordHash);
     if (!isMatch) {
       logAudit(maskEmail(cleanEmail), 'auth.login_failed', 'Incorrect password');
       return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (!memUser.emailVerified && !memUser.googleId) {
+      return res.status(403).json({ error: 'Please verify your email before signing in.', code: 'EMAIL_VERIFICATION_REQUIRED' });
     }
     if (memUser.suspended) {
       logAudit(maskEmail(cleanEmail), 'auth.login_blocked', 'Account suspended');
@@ -1776,6 +2031,8 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     }
     user = memUser;
   }
+
+  if (!user) return res.status(500).json({ error: 'Unable to establish account session.' });
 
   // Create persistent session
   await ensureUserReferralCode(user);
@@ -1824,6 +2081,127 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
   return res.json({ ok: true, authenticated: true, user: publicUser });
 });
 
+app.patch('/api/auth/profile', requireAuth, async (req: Request, res: Response) => {
+  const user = (req as Request & { user: ServerUser }).user;
+  const { name, phone, age } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : user.name;
+  if (cleanName.length < 2 || cleanName.length > 120) {
+    return res.status(400).json({ error: 'Full name must be between 2 and 120 characters.' });
+  }
+  const cleanPhone = phone === undefined ? user.phone || null : typeof phone === 'string' ? phone.trim().slice(0, 40) || null : null;
+  let cleanAge: number | null = user.age ?? null;
+  if (age !== undefined) {
+    if (age === null || age === '') cleanAge = null;
+    else if (Number.isInteger(Number(age)) && Number(age) >= 0 && Number(age) <= 120) cleanAge = Number(age);
+    else return res.status(400).json({ error: 'Age must be between 0 and 120.' });
+  }
+
+  if (isDbConfigured) {
+    await query('UPDATE users SET name = $1, phone = $2, age = $3 WHERE id = $4', [cleanName, cleanPhone, cleanAge, user.id]);
+  } else {
+    const memoryUser = MEMORY_USERS.find((candidate) => candidate.id === user.id);
+    if (memoryUser) Object.assign(memoryUser, { name: cleanName, phone: cleanPhone, age: cleanAge });
+  }
+  Object.assign(user, { name: cleanName, phone: cleanPhone, age: cleanAge });
+  const { passwordHash: _, ...publicUser } = user;
+  return res.json({ ok: true, user: publicUser, message: 'Profile updated successfully.' });
+});
+
+app.get('/api/notifications', requireAuth, async (req: Request, res: Response) => {
+  const user = (req as Request & { user: ServerUser }).user;
+  if (isDbConfigured) {
+    const result = await query<{
+      id: string; title: string; body: string; read: boolean; project_id: string | null; created_at: string;
+    }>('SELECT id, title, body, read, project_id, created_at FROM user_notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100', [user.id]);
+    return res.json({
+      ok: true,
+      notifications: result.rows.map((row) => ({
+        id: row.id, userId: user.id, title: row.title, body: row.body, read: Boolean(row.read),
+        projectId: row.project_id, createdAt: new Date(row.created_at).toISOString(),
+      })),
+    });
+  }
+  return res.json({ ok: true, notifications: MEMORY_NOTIFICATIONS.filter((item) => item.userId === user.id) });
+});
+
+app.patch('/api/notifications/read-all', requireAuth, async (req: Request, res: Response) => {
+  const user = (req as Request & { user: ServerUser }).user;
+  if (isDbConfigured) {
+    await query('UPDATE user_notifications SET read = true WHERE user_id = $1', [user.id]);
+  } else {
+    for (const item of MEMORY_NOTIFICATIONS) if (item.userId === user.id) item.read = true;
+  }
+  return res.json({ ok: true, message: 'All notifications marked as read.' });
+});
+
+async function issuePasswordReset(
+  target: { id: string; name: string; email: string },
+): Promise<{ accepted: boolean; errorReason?: string }> {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const resetId = `rst_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+  const resetUrl = `${resolveResetFrontendOrigin()}/reset-password?token=${encodeURIComponent(rawToken)}`;
+  let dbClient: PoolClient | null = null;
+  let transactionOpen = false;
+  let memoryChanged = false;
+  const previousMemory = new Map<string, string | null>();
+
+  const restoreMemory = () => {
+    if (!memoryChanged) return;
+    for (const [hash, usedAt] of previousMemory) {
+      const existing = MEMORY_PASSWORD_RESETS.get(hash);
+      if (existing) existing.usedAt = usedAt;
+    }
+    MEMORY_PASSWORD_RESETS.delete(tokenHash);
+  };
+
+  try {
+    if (isDbConfigured) {
+      if (!pool) return { accepted: false, errorReason: 'database_unavailable' };
+      dbClient = await pool.connect();
+      await dbClient.query('BEGIN');
+      transactionOpen = true;
+      await dbClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`password-reset:${target.id}`]);
+      await dbClient.query('UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [target.id]);
+      await dbClient.query(
+        'INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
+        [resetId, target.id, tokenHash, expiresAt.toISOString()],
+      );
+    }
+
+    const now = new Date().toISOString();
+    for (const existing of MEMORY_PASSWORD_RESETS.values()) {
+      if (existing.userId === target.id && !existing.usedAt) {
+        previousMemory.set(existing.tokenHash, existing.usedAt);
+        existing.usedAt = now;
+      }
+    }
+    MEMORY_PASSWORD_RESETS.set(tokenHash, {
+      id: resetId, userId: target.id, tokenHash, expiresAt: expiresAt.getTime(), usedAt: null,
+    });
+    memoryChanged = true;
+
+    const result = await sendPasswordResetEmail(target.email, target.name, resetUrl);
+    if (dbClient && transactionOpen) {
+      if (result.accepted) {
+        await dbClient.query('COMMIT');
+      } else {
+        await dbClient.query('ROLLBACK');
+      }
+      transactionOpen = false;
+    }
+    if (!result.accepted) restoreMemory();
+    return result;
+  } catch (error) {
+    if (dbClient && transactionOpen) await dbClient.query('ROLLBACK').catch(() => {});
+    restoreMemory();
+    throw error;
+  } finally {
+    dbClient?.release();
+  }
+}
+
 /**
  * Password recovery request endpoint.
  * Strictly requires a configured SMTP email provider before claiming an email was sent.
@@ -1836,140 +2214,62 @@ async function handleForgotPassword(req: Request, res: Response) {
   if (!isValidEmailAddress(cleanEmail)) {
     return res.status(400).json({ error: 'Please enter a valid email address.' });
   }
+  if (!(await verifyTurnstileToken(req, res, 'forgot_password'))) return;
 
-  if (!(await verifyTurnstileToken(req, res, 'forgot_password'))) {
-    return;
-  }
-
-  const smtp = getSmtpConfig();
-  if (!smtp.configured) {
-    logAudit(
-      'System',
-      'auth.password_reset_unconfigured',
-      'Password reset requested while SMTP email service is unconfigured'
-    );
+  if (!getSmtpConfig().configured) {
+    logAudit('System', 'auth.password_reset_unconfigured', 'Password reset requested while SMTP email service is unconfigured');
     return res.status(503).json({
       ok: false,
       emailDispatched: false,
       code: 'EMAIL_SERVICE_UNCONFIGURED',
-      error:
-        'Password reset email service is not configured on the server. Please configure SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASS.',
-      requiredEnv: ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS'],
+      error: 'Password reset email service is not configured on the server. Please configure the email provider.',
     });
   }
 
   let targetUser: { id: string; name: string; email: string; suspended: boolean } | null = null;
-
-  if (isDbConfigured) {
-    try {
-      const uRes = await query<{ id: string; name: string; email: string; suspended: boolean }>(
+  try {
+    if (isDbConfigured) {
+      const result = await query<{ id: string; name: string; email: string; suspended: boolean }>(
         'SELECT id, name, email, suspended FROM users WHERE LOWER(email) = $1 LIMIT 1',
-        [cleanEmail]
+        [cleanEmail],
       );
-      if (uRes.rows.length > 0) {
-        targetUser = uRes.rows[0];
+      targetUser = result.rows[0] || null;
+    } else {
+      const memUser = MEMORY_USERS.find((user) => user.email.toLowerCase() === cleanEmail);
+      if (memUser) {
+        targetUser = { id: memUser.id, name: memUser.name, email: memUser.email, suspended: memUser.suspended };
       }
-    } catch (err) {
-      console.error('[Password Reset Lookup Error]:', err);
-      return res.status(500).json({ error: 'Server error processing password reset request.' });
     }
-  } else {
-    const memUser = MEMORY_USERS.find((u) => u.email.toLowerCase() === cleanEmail);
-    if (memUser) {
-      targetUser = {
-        id: memUser.id,
-        name: memUser.name,
-        email: memUser.email,
-        suspended: memUser.suspended,
-      };
-    }
+  } catch (error) {
+    logServerError('[Password Reset Lookup Error]', error);
+    return res.status(500).json({ ok: false, error: 'Server error processing password reset request.' });
   }
 
   if (targetUser && !targetUser.suspended) {
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-    const resetId = `rst_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
-    const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
-
-    if (isDbConfigured) {
-      try {
-        // Invalidate prior unused tokens for this user so only the newest reset link is valid
-        await query('UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [
-          targetUser.id,
-        ]);
-        await query(
-          'INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
-          [resetId, targetUser.id, tokenHash, expiresAt.toISOString()]
-        );
-      } catch (err) {
-        console.error('[Password Reset Insert Error]:', err);
-        return res.status(500).json({ error: 'Failed to initialize password reset request.' });
+    try {
+      const delivery = await issuePasswordReset(targetUser);
+      if (!delivery.accepted) {
+        logAudit(maskEmail(cleanEmail), 'auth.password_reset_email_failed', 'Password reset email delivery failed');
       }
+    } catch (error) {
+      logServerError('[Password Reset Email Error]', error);
+      logAudit(maskEmail(cleanEmail), 'auth.password_reset_email_failed', 'Password reset email delivery failed');
     }
-
-    // Maintain in-memory reset record as well
-    for (const existing of MEMORY_PASSWORD_RESETS.values()) {
-      if (existing.userId === targetUser.id && !existing.usedAt) {
-        existing.usedAt = new Date().toISOString();
-      }
-    }
-    MEMORY_PASSWORD_RESETS.set(tokenHash, {
-      id: resetId,
-      userId: targetUser.id,
-      tokenHash,
-      expiresAt: expiresAt.getTime(),
-      usedAt: null,
-    });
-
-    const frontendOrigin = resolveResetFrontendOrigin(req);
-    const resetUrl = `${frontendOrigin}/reset-password?token=${encodeURIComponent(rawToken)}`;
-
-    const mailResult = await sendPasswordResetEmail(targetUser.email, targetUser.name, resetUrl);
-    if (!mailResult.accepted) {
-      // Roll back the un-emailed token so it does not remain active
-      MEMORY_PASSWORD_RESETS.delete(tokenHash);
-      if (isDbConfigured) {
-        await query('DELETE FROM password_resets WHERE id = $1', [resetId]).catch(() => {});
-      }
-      logAudit(
-        'System',
-        'auth.password_reset_email_failed',
-        `Reason: ${mailResult.errorReason || 'unknown'}`
-      );
-      return res.status(502).json({
-        ok: false,
-        emailDispatched: false,
-        code: 'EMAIL_DELIVERY_FAILED',
-        error: 'Unable to deliver password reset email at this time. Please try again later.',
-      });
-    }
-
-    logAudit(maskEmail(cleanEmail), 'auth.password_reset_dispatched', 'Reset email accepted by SMTP server');
   } else {
-    // For unknown or suspended accounts, verify SMTP transport health so broken SMTP never reports false success
-    const smtpHealthy = await verifySmtpConnection();
-    if (!smtpHealthy) {
-      logAudit('System', 'auth.password_reset_email_failed', 'Reason: smtp_verify_failed');
-      return res.status(502).json({
-        ok: false,
-        emailDispatched: false,
-        code: 'EMAIL_DELIVERY_FAILED',
-        error: 'Unable to deliver password reset email at this time. Please try again later.',
-      });
-    }
     logAudit('System', 'auth.password_reset_noop', 'Password reset requested for non-existent or suspended email');
   }
 
-  // Uniform response prevents email enumeration while guaranteeing SMTP provider acceptance
+  // A null delivery flag deliberately avoids revealing account existence. The
+  // request is accepted even when delivery fails; the user is told to retry.
   return res.json({
     ok: true,
-    emailDispatched: true,
-    message: 'If an account with that email exists, a password reset link has been sent to your inbox.',
+    emailDispatched: null,
+    message: 'If an account with that email exists, password reset instructions may be sent. Check your inbox; if you do not receive them, try again later.',
   });
 }
 
-app.post('/api/auth/forgot', handleForgotPassword);
-app.post('/api/auth/forgot-password', handleForgotPassword);
+app.post('/api/auth/forgot', rateLimit({ max: 5 }), handleForgotPassword);
+app.post('/api/auth/forgot-password', rateLimit({ max: 5 }), handleForgotPassword);
 
 async function handleResetPassword(req: Request, res: Response) {
   const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
@@ -2019,8 +2319,9 @@ async function handleResetPassword(req: Request, res: Response) {
         return res.status(400).json({ error: 'This password reset token has expired.' });
       }
 
-      const pwHash = await bcrypt.hash(newPassword, 10);
-      await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [pwHash, resetRow.user_id]);
+      const pwHash = await hashPassword(newPassword);
+      await client.query('UPDATE users SET password_hash = $1, email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $2', [pwHash, resetRow.user_id]);
+      await client.query('UPDATE email_verification_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [resetRow.user_id]);
       await client.query(
         'UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL',
         [resetRow.user_id]
@@ -2034,7 +2335,10 @@ async function handleResetPassword(req: Request, res: Response) {
       const memReset = MEMORY_PASSWORD_RESETS.get(tokenHash);
       if (memReset) memReset.usedAt = new Date().toISOString();
       const memUser = MEMORY_USERS.find((u) => u.id === resetRow.user_id);
-      if (memUser) memUser.passwordHash = pwHash;
+      if (memUser) {
+        memUser.passwordHash = pwHash;
+        memUser.emailVerified = true;
+      }
       for (const sess of MEMORY_SESSIONS.values()) {
         if (sess.userId === resetRow.user_id) sess.revoked = true;
       }
@@ -2047,7 +2351,7 @@ async function handleResetPassword(req: Request, res: Response) {
       });
     } catch (err) {
       await client.query('ROLLBACK');
-      console.error('[Password Reset Error]:', err);
+      logServerError('[Password Reset Error]', err);
       return res.status(500).json({ error: 'Server error processing password reset.' });
     } finally {
       client.release();
@@ -2071,8 +2375,9 @@ async function handleResetPassword(req: Request, res: Response) {
     return res.status(400).json({ error: 'Account associated with this reset token was not found.' });
   }
 
-  const pwHash = await bcrypt.hash(newPassword, 10);
+  const pwHash = await hashPassword(newPassword);
   memUser.passwordHash = pwHash;
+  memUser.emailVerified = true;
   const nowIso = new Date().toISOString();
   memReset.usedAt = nowIso;
   for (const r of MEMORY_PASSWORD_RESETS.values()) {
@@ -2094,8 +2399,8 @@ async function handleResetPassword(req: Request, res: Response) {
   });
 }
 
-app.post('/api/auth/reset', handleResetPassword);
-app.post('/api/auth/reset-password', handleResetPassword);
+app.post('/api/auth/reset', rateLimit({ max: 10 }), handleResetPassword);
+app.post('/api/auth/reset-password', rateLimit({ max: 10 }), handleResetPassword);
 
 app.get('/api/auth/reset/validate', async (req: Request, res: Response) => {
   const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
@@ -2181,7 +2486,7 @@ app.get('/api/auth/reset/validate', async (req: Request, res: Response) => {
   return res.json({ ok: true, valid: true });
 });
 
-app.post('/api/auth/change-password', requireAuth, async (req: Request, res: Response) => {
+app.post('/api/auth/change-password', requireAuth, rateLimit({ max: 10 }), async (req: Request, res: Response) => {
   const user = (req as Request & { user: ServerUser }).user;
   const { currentPassword, newPassword } = req.body || {};
 
@@ -2195,24 +2500,35 @@ app.post('/api/auth/change-password', requireAuth, async (req: Request, res: Res
     return res.status(400).json({ error: 'New password exceeds maximum permitted length.' });
   }
 
-  if (!verifyPassword(currentPassword, user.passwordHash)) {
+  if (!(await verifyPassword(currentPassword, user.passwordHash))) {
     return res.status(401).json({ error: 'Current password is incorrect.' });
   }
 
-  const pwHash = await bcrypt.hash(newPassword, 10);
+  const pwHash = await hashPassword(newPassword);
+  const rawSessionToken = req.cookies[SESSION_COOKIE] || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '');
+  const currentSessionHash = rawSessionToken ? crypto.createHash('sha256').update(rawSessionToken).digest('hex') : '';
 
-  if (isDbConfigured) {
+  if (isDbConfigured && pool) {
+    const client = await pool.connect();
     try {
-      await query('UPDATE users SET password_hash = $1 WHERE id = $2', [pwHash, user.id]);
+      await client.query('BEGIN');
+      await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [pwHash, user.id]);
+      await client.query('UPDATE user_sessions SET revoked = true WHERE user_id = $1 AND token_hash <> $2', [user.id, currentSessionHash]);
+      await client.query('UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [user.id]);
+      await client.query('COMMIT');
     } catch (err) {
-      console.error('[Change Password DB Error]:', err);
+      await client.query('ROLLBACK').catch(() => {});
+      logServerError('[Change Password DB Error]', err);
       return res.status(500).json({ error: 'Failed to update password.' });
+    } finally {
+      client.release();
     }
   }
 
   const memUser = MEMORY_USERS.find((u) => u.id === user.id);
-  if (memUser) {
-    memUser.passwordHash = pwHash;
+  if (memUser) memUser.passwordHash = pwHash;
+  for (const [hash, session] of MEMORY_SESSIONS.entries()) {
+    if (session.userId === user.id && hash !== currentSessionHash) session.revoked = true;
   }
 
   logAudit(user.id, 'user.password_change', 'Password updated from account settings');
@@ -2263,11 +2579,11 @@ app.get('/api/projects', async (req: Request, res: Response) => {
              ) AS updates
              FROM projects p
              LEFT JOIN project_updates u ON u.project_id = p.id
-             WHERE p.client_id = $1 OR LOWER(p.client_email) = LOWER($2)
+             WHERE p.client_id = $1
              GROUP BY p.id
              ORDER BY p.created_at DESC`;
 
-      const params = user.role === 'admin' ? [] : [user.id, user.email];
+      const params = user.role === 'admin' ? [] : [user.id];
       const result = await query(q, params);
 
       const projects = result.rows.map((row: any) => ({
@@ -2300,24 +2616,27 @@ app.get('/api/projects', async (req: Request, res: Response) => {
 
       return res.json({ ok: true, projects });
     } catch (err) {
-      console.warn('[Projects Query DB Warning] Falling back to memory:', err);
+      logServerError('[Projects Query DB Error]', err);
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(503).json({ ok: false, error: 'Projects are temporarily unavailable.' });
+      }
     }
   }
 
   const userProjects =
     user.role === 'admin'
       ? MEMORY_PROJECTS
-      : MEMORY_PROJECTS.filter((p) => p.clientId === user.id || p.clientEmail.toLowerCase() === user.email.toLowerCase());
+      : MEMORY_PROJECTS.filter((p) => p.clientId === user.id);
 
   return res.json({ ok: true, projects: userProjects });
 });
 
-app.post('/api/projects', async (req: Request, res: Response) => {
+app.post('/api/projects', rateLimit({ max: 10 }), async (req: Request, res: Response) => {
   const body = req.body || {};
   const user = await resolveAuthUser(req);
 
-  const clientName = String(body.name || user?.name || '').trim();
-  const clientEmail = String(body.email || user?.email || '').trim().toLowerCase();
+  const clientName = user ? user.name : String(body.name || '').trim();
+  const clientEmail = user ? user.email : String(body.email || '').trim().toLowerCase();
   const title = String(body.title || '').trim();
   const description = String(body.description || '').trim();
   const service = String(body.service || 'website-development').trim();
@@ -2341,9 +2660,19 @@ app.post('/api/projects', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid service selection.' });
   }
 
+  const attachmentValidation = validateProjectAttachments(body.attachments);
+  if (attachmentValidation.error) return res.status(400).json({ error: attachmentValidation.error });
+
   const now = new Date().toISOString();
   const projectId = generateProjectId();
-  const id = `proj_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  // A stable internal ID makes an identical retry idempotent without trusting a
+  // browser-supplied ID or adding another client-controlled credential.
+  const submissionHash = crypto.createHash('sha256').update(JSON.stringify({
+    userId: user?.id || null,
+    email: clientEmail,
+    body,
+  })).digest('hex');
+  const id = `proj_${submissionHash.slice(0, 48)}`;
   const updateId = `upd_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
   const newProject: ServerProject = {
@@ -2362,7 +2691,7 @@ app.post('/api/projects', async (req: Request, res: Response) => {
     budget: body.budget ? String(body.budget).trim().slice(0, 80) : "Custom — Let's Discuss",
     deadline: body.deadline ? String(body.deadline).trim().slice(0, 80) : null,
     references: body.references ? String(body.references).trim().slice(0, 2000) : null,
-    attachments: Array.isArray(body.attachments) ? body.attachments.slice(0, 5) : [],
+    attachments: attachmentValidation.attachments,
     extra: body.extra && typeof body.extra === 'object' && !Array.isArray(body.extra) ? body.extra : {},
     status: 'submitted',
     progress: 0,
@@ -2388,6 +2717,28 @@ app.post('/api/projects', async (req: Request, res: Response) => {
     try {
       client = await pool.connect();
       await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [id]);
+      const existingSubmission = await client.query<{ id: string; project_id: string; client_id: string | null }>(
+        'SELECT id, project_id, client_id FROM projects WHERE id = $1',
+        [id],
+      );
+      const duplicate = existingSubmission.rows[0];
+      if (duplicate) {
+        if ((duplicate.client_id && !user) || (duplicate.client_id && user && duplicate.client_id !== user.id && user.role !== 'admin')) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ ok: false, error: 'This project request has already been claimed.' });
+        }
+        await client.query('ROLLBACK');
+        return res.json({
+          ok: true,
+          projectId: duplicate.project_id,
+          project: { ...newProject, id: duplicate.id, projectId: duplicate.project_id },
+          referralAttributed: false,
+          claimEmailSent: null,
+          duplicate: true,
+          message: `Project request ${duplicate.project_id} was already received.`,
+        });
+      }
 
       // Server-side referral attribution check (tamper-resistant, no self-referral, no claiming existing clients, serialized against concurrent duplicate submissions)
       if (signedReferral) {
@@ -2552,7 +2903,7 @@ app.post('/api/projects', async (req: Request, res: Response) => {
       if (client) {
         try { await client.query('ROLLBACK'); } catch { /* preserve original database error */ }
       }
-      console.error('[Project Submission DB Error]:', err instanceof Error ? err.message : 'Unknown database error');
+      logServerError('[Project Submission DB Error]', err);
       return res.status(503).json({ error: 'Project request could not be saved right now. Please try again shortly.' });
     } finally {
       client?.release();
@@ -2561,10 +2912,44 @@ app.post('/api/projects', async (req: Request, res: Response) => {
     return res.status(503).json({ error: 'Project submission is temporarily unavailable because persistent storage is not configured.' });
   } else {
     // Development-only fallback; do not use volatile memory as production persistence.
+    const duplicate = MEMORY_PROJECTS.find((project) => project.id === id);
+    if (duplicate) {
+      if ((duplicate.clientId && !user) || (duplicate.clientId && user && duplicate.clientId !== user.id && user.role !== 'admin')) {
+        return res.status(409).json({ ok: false, error: 'This project request has already been claimed.' });
+      }
+      return res.json({
+        ok: true,
+        projectId: duplicate.projectId,
+        project: duplicate,
+        referralAttributed: false,
+        claimEmailSent: null,
+        duplicate: true,
+        message: `Project request ${duplicate.projectId} was already received.`,
+      });
+    }
     MEMORY_PROJECTS.unshift(newProject);
   }
 
-  MEMORY_PROJECTS.unshift(newProject);
+  let claimEmailSent: boolean | null = null;
+  if (!user) {
+    try {
+      const claimDelivery = await issueProjectClaim({
+        id: newProject.id,
+        projectId: newProject.projectId,
+        clientEmail: newProject.clientEmail,
+        clientName: newProject.clientName,
+      });
+      claimEmailSent = claimDelivery.accepted;
+      if (!claimDelivery.accepted) {
+        logAudit(maskEmail(clientEmail), 'project.claim_email_failed', `Project ${projectId} remains unclaimed`);
+      }
+    } catch (error) {
+      claimEmailSent = false;
+      logServerError('[Project Claim Email Error]', error);
+      logAudit(maskEmail(clientEmail), 'project.claim_email_failed', `Project ${projectId} remains unclaimed`);
+    }
+  }
+
   logAudit(clientEmail, 'project.submit', `${projectId} (${service}) — ${title}`);
   if (attributedReferrer) {
     clearReferralCookie(res, req);
@@ -2580,8 +2965,110 @@ app.post('/api/projects', async (req: Request, res: Response) => {
     projectId,
     project: newProject,
     referralAttributed: Boolean(attributedReferrer),
-    message: `Project request ${projectId} received successfully.`,
+    claimEmailSent,
+    duplicate: false,
+    message: user
+      ? `Project request ${projectId} received successfully.`
+      : claimEmailSent
+        ? `Project request ${projectId} received. Check your email for a secure claim link.`
+        : `Project request ${projectId} received, but the claim email could not be sent. Request a new claim link later.`,
   });
+});
+
+app.post('/api/projects/claim-request', rateLimit({ max: 5 }), async (req: Request, res: Response) => {
+  const projectKey = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+  if (!projectKey) return res.status(400).json({ error: 'A project ID is required.' });
+  const publicId = projectKey.toUpperCase();
+  let target: ProjectClaimTarget | null = null;
+
+  if (isDbConfigured) {
+    const result = await query<{
+      id: string; project_id: string; client_email: string; client_name: string;
+    }>(
+      `SELECT id, project_id, client_email, client_name FROM projects
+       WHERE (id = $1 OR project_id = $2) AND client_id IS NULL LIMIT 1`,
+      [projectKey, publicId],
+    );
+    const row = result.rows[0];
+    if (row) target = { id: row.id, projectId: row.project_id, clientEmail: row.client_email, clientName: row.client_name };
+  } else {
+    const project = MEMORY_PROJECTS.find((item) => !item.clientId && (item.id === projectKey || item.projectId === publicId));
+    if (project) target = { id: project.id, projectId: project.projectId, clientEmail: project.clientEmail, clientName: project.clientName };
+  }
+
+  if (target) {
+    try {
+      const delivery = await issueProjectClaim(target);
+      if (!delivery.accepted) {
+        return res.status(502).json({ ok: false, error: 'Unable to send a new claim link. Please try again later.' });
+      }
+    } catch {
+      return res.status(502).json({ ok: false, error: 'Unable to send a new claim link. Please try again later.' });
+    }
+  }
+  return res.json({ ok: true, message: 'If the project is available to claim, a secure link has been sent to its email address.' });
+});
+
+app.post('/api/projects/claim', requireAuth, rateLimit({ max: 10 }), async (req: Request, res: Response) => {
+  const user = (req as Request & { user: ServerUser }).user;
+  const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  if (!rawToken || rawToken.length > 2048) return res.status(400).json({ error: 'A valid project claim token is required.' });
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+  if (isDbConfigured && pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query<{
+        id: string; project_id: string; client_id: string | null; client_email: string;
+        claim_expires_at: string | null; claim_used_at: string | null;
+      }>(
+        `SELECT id, project_id, client_id, client_email, claim_expires_at, claim_used_at
+         FROM projects WHERE claim_token_hash = $1 FOR UPDATE`,
+        [tokenHash],
+      );
+      const project = result.rows[0];
+      if (!project || project.client_id || project.claim_used_at || !project.claim_expires_at ||
+          new Date(project.claim_expires_at).getTime() < Date.now()) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: 'This project claim link is invalid, used, or expired.' });
+      }
+      if (project.client_email.toLowerCase() !== user.email.toLowerCase()) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ ok: false, error: 'Sign in with the email address used for this project.' });
+      }
+      const updated = await client.query(
+        'UPDATE projects SET client_id = $1, claim_used_at = NOW() WHERE id = $2 AND client_id IS NULL',
+        [user.id, project.id],
+      );
+      if (updated.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ ok: false, error: 'This project has already been claimed.' });
+      }
+      await client.query('UPDATE referrals SET client_user_id = $1 WHERE project_id = $2 AND client_user_id IS NULL', [user.id, project.id]);
+      await client.query('COMMIT');
+      return res.json({ ok: true, claimed: true, projectId: project.project_id });
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      logServerError('[Project Claim DB Error]', error);
+      return res.status(500).json({ ok: false, error: 'Unable to claim this project right now.' });
+    } finally {
+      client.release();
+    }
+  }
+  if (process.env.NODE_ENV === 'production') return res.status(503).json({ error: 'Persistent storage is unavailable.' });
+
+  const claim = MEMORY_PROJECT_CLAIMS.get(tokenHash);
+  const project = claim ? MEMORY_PROJECTS.find((item) => item.id === claim.projectId) : undefined;
+  if (!claim || !project || claim.usedAt || claim.expiresAt < Date.now() || project.clientId) {
+    return res.status(400).json({ ok: false, error: 'This project claim link is invalid, used, or expired.' });
+  }
+  if (project.clientEmail.toLowerCase() !== user.email.toLowerCase()) {
+    return res.status(403).json({ ok: false, error: 'Sign in with the email address used for this project.' });
+  }
+  project.clientId = user.id;
+  claim.usedAt = new Date().toISOString();
+  return res.json({ ok: true, claimed: true, projectId: project.projectId });
 });
 
 app.get('/api/projects/:id', async (req: Request, res: Response) => {
@@ -2619,7 +3106,7 @@ app.get('/api/projects/:id', async (req: Request, res: Response) => {
       }
 
       const row = result.rows[0];
-      const isOwner = row.client_id === user.id || row.client_email?.toLowerCase() === user.email.toLowerCase();
+      const isOwner = row.client_id === user.id;
       if (user.role !== 'admin' && !isOwner) {
         return res.status(403).json({ error: 'Access denied.' });
       }
@@ -2654,7 +3141,10 @@ app.get('/api/projects/:id', async (req: Request, res: Response) => {
 
       return res.json({ ok: true, project });
     } catch (err) {
-      console.warn('[Project Detail DB Warning]:', err);
+      logServerError('[Project Detail DB Error]', err);
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(503).json({ ok: false, error: 'This project is temporarily unavailable.' });
+      }
     }
   }
 
@@ -2664,7 +3154,7 @@ app.get('/api/projects/:id', async (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Project not found.' });
   }
 
-  if (user.role !== 'admin' && project.clientId !== user.id && project.clientEmail.toLowerCase() !== user.email.toLowerCase()) {
+  if (user.role !== 'admin' && project.clientId !== user.id) {
     return res.status(403).json({ error: 'Access denied.' });
   }
 
@@ -2749,7 +3239,7 @@ app.get('/api/admin/stats', requireAdmin, async (_req: Request, res: Response) =
         },
       });
     } catch (err) {
-      console.error('[Admin Stats DB Error]:', err);
+      logServerError('[Admin Stats DB Error]', err);
       return res.status(500).json({ error: 'Failed to aggregate admin statistics.' });
     }
   }
@@ -2828,7 +3318,7 @@ app.get('/api/admin/users', requireAdmin, async (req: Request, res: Response) =>
       const usersRes = await query(`
         SELECT 
           id, name, email, phone, age, role, token_balance, suspended, 
-          avatar_url, created_at,
+          avatar_url, created_at, email_verified_at, google_id,
           (google_id IS NOT NULL) AS is_google,
           (CASE WHEN google_id IS NOT NULL THEN 'google' ELSE 'email' END) AS provider
         FROM users
@@ -2849,6 +3339,7 @@ app.get('/api/admin/users', requireAdmin, async (req: Request, res: Response) =>
           tokenBalance: row.token_balance,
           suspended: Boolean(row.suspended),
           avatarUrl: row.avatar_url,
+          emailVerified: Boolean(row.email_verified_at || row.google_id),
           createdAt: row.created_at,
           isGoogle: Boolean(row.is_google),
           provider: row.provider,
@@ -2861,7 +3352,7 @@ app.get('/api/admin/users', requireAdmin, async (req: Request, res: Response) =>
         },
       });
     } catch (err) {
-      console.error('[Admin Users Query Error]:', err);
+      logServerError('[Admin Users Query Error]', err);
       return res.status(500).json({ error: 'Database error fetching users list.' });
     }
   }
@@ -2934,7 +3425,7 @@ app.patch('/api/admin/users/:id/status', requireAdmin, async (req: Request, res:
         message: `User account ${suspended ? 'suspended and sessions revoked' : 'reinstated'}.`,
       });
     } catch (err) {
-      console.error('[Admin Status Update Error]:', err);
+      logServerError('[Admin Status Update Error]', err);
       return res.status(500).json({ error: 'Failed to update user status.' });
     }
   }
@@ -2982,7 +3473,7 @@ app.patch('/api/admin/users/:id/role', requireAdmin, async (req: Request, res: R
         message: `User role updated to ${role}.`,
       });
     } catch (err) {
-      console.error('[Admin Role Update Error]:', err);
+      logServerError('[Admin Role Update Error]', err);
       return res.status(500).json({ error: 'Failed to update user role.' });
     }
   }
@@ -2995,42 +3486,38 @@ app.patch('/api/admin/users/:id/role', requireAdmin, async (req: Request, res: R
 app.post('/api/admin/users/:id/reset-password', requireAdmin, async (req: Request, res: Response) => {
   const targetUserId = req.params.id;
   const adminActor = (req as Request & { user: ServerUser }).user;
+  if (!isDbConfigured) return res.status(503).json({ error: 'Database service unavailable.' });
 
-  if (isDbConfigured) {
-    try {
-      const uRes = await query('SELECT id, email, name FROM users WHERE id = $1', [targetUserId]);
-      if (uRes.rows.length === 0) {
-        return res.status(404).json({ error: 'User not found.' });
-      }
-      const target = uRes.rows[0];
+  const uRes = await query<{ id: string; email: string; name: string }>(
+    'SELECT id, email, name FROM users WHERE id = $1',
+    [targetUserId],
+  );
+  const target = uRes.rows[0];
+  if (!target) return res.status(404).json({ error: 'User not found.' });
 
-      const rawToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-      const resetId = `rst_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
-      const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const resetId = `rst_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+  await query('UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [targetUserId]);
+  await query(
+    'INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
+    [resetId, targetUserId, tokenHash, expiresAt.toISOString()],
+  );
 
-      await query(
-        'INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)',
-        [resetId, target.id, tokenHash, expiresAt.toISOString()]
-      );
-
-      logAudit(adminActor.email, 'admin.password_reset_link_generated', `Generated single-use reset token for ${target.email}`);
-
-      return res.json({
-        ok: true,
-        user: { id: target.id, email: target.email, name: target.name },
-        resetToken: rawToken,
-        resetPath: `/reset-password?token=${rawToken}`,
-        expiresInMinutes: 60,
-        message: 'Single-use password reset link generated successfully. Expires in 60 minutes.',
-      });
-    } catch (err) {
-      console.error('[Admin Password Reset Link Error]:', err);
-      return res.status(500).json({ error: 'Failed to generate reset link.' });
-    }
+  const resetUrl = `${configuredFrontendOrigin()}/reset-password?token=${encodeURIComponent(rawToken)}`;
+  const delivery = await sendPasswordResetEmail(target.email, target.name, resetUrl);
+  if (!delivery.accepted) {
+    await query('DELETE FROM password_resets WHERE id = $1', [resetId]).catch(() => {});
+    return res.status(502).json({ ok: false, error: 'Unable to deliver the password reset email.' });
   }
-
-  return res.status(503).json({ error: 'Database service unavailable.' });
+  logAudit(adminActor.email, 'admin.password_reset_link_sent', `Sent single-use reset link to ${target.email}`);
+  return res.json({
+    ok: true,
+    user: { id: target.id, email: target.email, name: target.name },
+    expiresInMinutes: 60,
+    message: 'A single-use password reset link was sent to the account email. It expires in 60 minutes.',
+  });
 });
 
 app.get('/api/admin/projects', requireAdmin, async (req: Request, res: Response) => {
@@ -3125,7 +3612,7 @@ app.get('/api/admin/projects', requireAdmin, async (req: Request, res: Response)
         },
       });
     } catch (err) {
-      console.error('[Admin Projects Query Error]:', err);
+      logServerError('[Admin Projects Query Error]', err);
       return res.status(500).json({ error: 'Database error fetching admin projects.' });
     }
   }
@@ -3201,7 +3688,7 @@ app.patch('/api/admin/projects/:id', requireAdmin, async (req: Request, res: Res
       });
     } catch (err) {
       await client.query('ROLLBACK');
-      console.error('[Admin Project Update Error]:', err);
+      logServerError('[Admin Project Update Error]', err);
       return res.status(500).json({ error: 'Failed to update project.' });
     } finally {
       client.release();
@@ -3226,7 +3713,7 @@ app.delete('/api/admin/projects/:id', requireAdmin, async (req: Request, res: Re
       logAudit(adminActor.email, 'admin.project_delete', `${project.project_id} (${project.title})`);
       return res.json({ ok: true, message: `Project ${project.project_id} deleted successfully.` });
     } catch (err) {
-      console.error('[Admin Project Delete Error]:', err);
+      logServerError('[Admin Project Delete Error]', err);
       return res.status(500).json({ error: 'Failed to delete project.' });
     }
   }
@@ -3259,7 +3746,7 @@ app.get('/api/admin/logs', requireAdmin, async (req: Request, res: Response) => 
         offset,
       });
     } catch (err) {
-      console.error('[Admin Logs Query Error]:', err);
+      logServerError('[Admin Logs Query Error]', err);
       return res.status(500).json({ error: 'Failed to fetch audit logs.' });
     }
   }
@@ -3313,8 +3800,12 @@ app.get('/api/admin/system', requireAdmin, async (_req: Request, res: Response) 
 app.post('/api/admin/clients', requireAdmin, (req: Request, res: Response) => {
   const { clientId, action, amount, reason, suspended } = req.body || {};
   if (action === 'suspend') {
-    req.params.id = clientId;
-    req.body.suspended = Boolean(suspended);
+    if (!clientId || typeof suspended !== 'boolean') {
+      return res.status(400).json({ error: 'A clientId and boolean suspended value are required.' });
+    }
+    req.method = 'PATCH';
+    req.url = `/api/admin/users/${encodeURIComponent(String(clientId))}/status`;
+    req.originalUrl = req.url;
     return (app._router.handle as any)(req, res);
   }
 
@@ -3330,7 +3821,7 @@ app.post('/api/admin/clients', requireAdmin, (req: Request, res: Response) => {
  * Validates a referral code, blocks self-referrals and existing-client overrides,
  * and sets a tamper-resistant HMAC-SHA256 signed HttpOnly cookie (`tc_ref`).
  */
-app.post('/api/referrals/track', async (req: Request, res: Response) => {
+app.post('/api/referrals/track', rateLimit({ max: 20 }), async (req: Request, res: Response) => {
   const { code } = req.body || {};
   const cleanCode = String(code || '').trim().toUpperCase();
 
@@ -3424,7 +3915,7 @@ app.post('/api/referrals/track', async (req: Request, res: Response) => {
         referrerName: referrer.name.split(' ')[0],
       });
     } catch (err) {
-      console.error('[Referral Track Error]:', err);
+      logServerError('[Referral Track Error]', err);
       return res.status(500).json({ error: 'Unable to record referral attribution.' });
     }
   }
@@ -3595,7 +4086,7 @@ app.get('/api/referrals/me', requireAuth, async (req: Request, res: Response) =>
         referrals,
       });
     } catch (err) {
-      console.error('[Referrals Me Query Error]:', err);
+      logServerError('[Referrals Me Query Error]', err);
       return res.status(500).json({ error: 'Failed to load your referrals.' });
     }
   }
@@ -3767,7 +4258,7 @@ app.get('/api/admin/referrals', requireAdmin, async (req: Request, res: Response
         referrals,
       });
     } catch (err) {
-      console.error('[Admin Referrals Query Error]:', err);
+      logServerError('[Admin Referrals Query Error]', err);
       return res.status(500).json({ error: 'Database error fetching referrals.' });
     }
   }
@@ -4019,7 +4510,7 @@ app.patch('/api/admin/referrals/:id', requireAdmin, async (req: Request, res: Re
       });
     } catch (err) {
       await client.query('ROLLBACK');
-      console.error('[Admin Referral Update Error]:', err);
+      logServerError('[Admin Referral Update Error]', err);
       return res.status(500).json({ error: 'Database error updating referral status.' });
     } finally {
       client.release();
@@ -4036,6 +4527,6 @@ app.all('/api/*', (_req: Request, res: Response) => {
 
 // Global Error Handler
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('[API Error]:', err.message);
+  logServerError('[API Error]', err);
   return res.status(500).json({ error: 'An unexpected server error occurred.' });
 });

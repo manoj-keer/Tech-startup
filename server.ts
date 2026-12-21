@@ -6,12 +6,16 @@ import fs from 'fs';
 import { app } from './server/app.js';
 import { runMigrations } from './server/migrate.js';
 import { isDbConfigured, checkDbConnection } from './server/db.js';
+import { assertProductionSecurityConfig } from './server/security-config.js';
 
 const isProduction = process.env.NODE_ENV === 'production';
 // Prioritize DEFAULT_APP_PORT (3000 in AI Studio / Cloud Run where Nginx occupies PORT=8080)
 const PORT = Number(process.env.DEFAULT_APP_PORT) || Number(process.env.PORT) || 3000;
 
-async function initDatabaseInBackground() {
+async function initDatabase() {
+  if (isProduction && !isDbConfigured) {
+    throw new Error('DATABASE_URL is required in production.');
+  }
   if (!isDbConfigured) {
     console.info('[Database] DATABASE_URL is not set. Operating in resilient standalone mode.');
     return;
@@ -21,18 +25,22 @@ async function initDatabaseInBackground() {
     const conn = await checkDbConnection();
     if (conn.ok) {
       console.info('[Database] PostgreSQL connection established.');
-      await runMigrations().catch((err) => {
-        console.warn('[Database Migration Warning]:', err instanceof Error ? err.message : String(err));
-      });
+      const migrations = await runMigrations();
+      if (!migrations.success && isProduction) throw new Error(migrations.message);
     } else {
-      console.warn('[Database] PostgreSQL is unreachable:', conn.message);
+      if (isProduction) throw new Error(conn.message);
+      console.warn('[Database] PostgreSQL is unreachable.');
     }
   } catch (err) {
-    console.warn('[Database Init Warning]:', err instanceof Error ? err.message : String(err));
+    if (isProduction) throw err;
+    console.warn('[Database Init Warning]: Database initialization failed.');
   }
 }
 
 async function bootstrap() {
+  if (process.env.NODE_ENV === 'production') assertProductionSecurityConfig();
+
+
   console.info('====================================================');
   console.info('   THE CREATORS — Unified Full-Stack Application');
   console.info('   "Build. Break. On Demand."');
@@ -65,11 +73,12 @@ async function bootstrap() {
     }
   }
 
+  await initDatabase();
+
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.info(`[Server] Full-stack application listening on http://0.0.0.0:${PORT}`);
     console.info(`[Health] API Health: http://localhost:${PORT}/api/health`);
     console.info(`[Health] API Ready:  http://localhost:${PORT}/api/ready`);
-    void initDatabaseInBackground();
   });
 
   const shutdown = (signal: string) => {
@@ -85,6 +94,6 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  console.error('[Fatal Bootstrap Error]:', err instanceof Error ? err.message : String(err));
+  console.error('[Fatal Bootstrap Error]: Startup failed. Check the required environment configuration and database connectivity.');
   process.exit(1);
 });

@@ -16,6 +16,8 @@ import { LoginPage } from '@/pages/login';
 import { RegisterPage } from '@/pages/register';
 import { ForgotPasswordPage } from '@/pages/forgot-password';
 import { ResetPasswordPage } from '@/pages/reset-password';
+import { VerifyEmailPage } from '@/pages/verify-email';
+import { ClaimProjectPage } from '@/pages/claim-project';
 import { DashboardPage } from '@/pages/dashboard';
 import { AdminPage } from '@/pages/admin';
 import { ReferAndEarnPage } from '@/pages/refer-and-earn';
@@ -78,7 +80,7 @@ export default function App() {
   // Route matching
   const isDashboard = currentPath.startsWith('/dashboard');
   const isAdmin = currentPath.startsWith('/admin') && currentPath !== '/admin/login';
-  const isAuthPage = ['/login', '/register', '/forgot-password', '/reset-password', '/admin/login'].includes(currentPath);
+  const isAuthPage = ['/login', '/register', '/forgot-password', '/reset-password', '/verify-email', '/claim-project', '/admin/login'].includes(currentPath);
   const showChrome = !isDashboard && !isAdmin;
   const isHomeRoute = currentPath === '/' || currentPath === '/process' || currentPath === '/community';
   const showTagline = showChrome && !isAuthPage && !isHomeRoute;
@@ -137,6 +139,14 @@ export default function App() {
     if (currentPath === '/reset-password') {
       const token = searchParams.get('token') || undefined;
       return <ResetPasswordPage tokenFromQuery={token} navigate={navigate} />;
+    }
+    if (currentPath === '/verify-email') {
+      const token = searchParams.get('token') || undefined;
+      return <VerifyEmailPage token={token} navigate={navigate} />;
+    }
+    if (currentPath === '/claim-project') {
+      const token = searchParams.get('token') || undefined;
+      return <ClaimProjectPage token={token} navigate={navigate} />;
     }
 
     // 6. Dashboard (/dashboard)

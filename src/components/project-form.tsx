@@ -128,14 +128,14 @@ export function ProjectForm({
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    if (attachments.length + files.length > 5) {
-      setFileError('Maximum 5 files allowed.');
+    if (attachments.length + files.length > 3) {
+      setFileError('Maximum 3 files allowed.');
       return;
     }
 
     Array.from(files).forEach((file) => {
-      if (file.size > 2 * 1024 * 1024) {
-        setFileError(`"${file.name}" exceeds 2MB limit.`);
+      if (file.size > 1024 * 1024) {
+        setFileError(`"${file.name}" exceeds 1MB limit.`);
         return;
       }
 
@@ -184,62 +184,37 @@ export function ProjectForm({
 
     setSubmitting(true);
     try {
-      let created: Project;
-      try {
-        const response = await api<{
-          ok: boolean;
-          projectId: string;
-          project: Project;
-          message: string;
-        }>('/api/projects', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: form.name.trim(),
-            email: form.email.trim(),
-            phone: form.phone.trim() || undefined,
-            age: form.age ? Number(form.age) : undefined,
-            service,
-            title: form.title.trim(),
-            description: form.description.trim(),
-            requirements: form.requirements.trim() || undefined,
-            budget: form.budget,
-            deadline: form.deadline,
-            references: form.references.trim() || undefined,
-            extra,
-            attachments,
-          }),
-        });
-
-        if (!response.ok || !response.project) {
-          throw new Error('The server did not confirm the project request.');
-        }
-        created = response.project;
-        store.addProject(created);
-      } catch (apiErr) {
-        // Resilient fallback to local store if offline
-        created = store.createProject({
+      const response = await api<{
+        ok: boolean;
+        projectId: string;
+        project: Project;
+        message: string;
+      }>('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: form.name.trim(),
+          email: form.email.trim(),
+          phone: form.phone.trim() || undefined,
+          age: form.age ? Number(form.age) : undefined,
           service,
-          title: form.title,
-          description: form.description,
-          requirements: form.requirements,
+          title: form.title.trim(),
+          description: form.description.trim(),
+          requirements: form.requirements.trim() || undefined,
           budget: form.budget,
           deadline: form.deadline,
-          references: form.references,
+          references: form.references.trim() || undefined,
           extra,
           attachments,
-          clientName: form.name,
-          clientEmail: form.email,
-          clientPhone: form.phone,
-          age: form.age ? Number(form.age) : undefined,
-          clientId: sessionUser?.id || null,
-        });
-      }
-
+        }),
+      });
+      if (!response.ok || !response.project) throw new Error('The server did not confirm the project request.');
+      const created = response.project;
+      store.addProject(created);
       setSubmittedProject(created);
-      push('success', `Project request ${created.projectId} submitted successfully.`);
+      push('success', response.message || `Project request ${created.projectId} received.`);
       if (onComplete) onComplete(created);
-    } catch {
-      push('error', 'Submission could not be completed. Please try again.');
+    } catch (error) {
+      push('error', error instanceof Error ? error.message : 'Submission could not be completed. Please try again.');
     } finally {
       setSubmitting(false);
     }

@@ -1,91 +1,71 @@
 import fs from 'fs';
 import path from 'path';
 import { pool, isDbConfigured, checkDbConnection } from './db.js';
+const MIGRATION_LOCK_NAME = 'the-creators-schema-migrations';
+/**
+ * Apply each SQL file once, in filename order, under a database advisory lock.
+ * Existing databases without schema_migrations are safely migrated once; the
+ * current SQL files are additive/idempotent for that one-time compatibility run.
+ */
 export async function runMigrations() {
     if (!isDbConfigured || !pool) {
-        return {
-            success: false,
-            message: 'Migrations skipped: DATABASE_URL is not set.',
-        };
+        return { success: false, message: 'Migrations skipped: DATABASE_URL is not set.' };
     }
     const conn = await checkDbConnection();
-    if (!conn.ok) {
-        return {
-            success: false,
-            message: `Migrations skipped: ${conn.message}`,
-        };
-    }
+    if (!conn.ok)
+        return { success: false, message: `Migrations skipped: ${conn.message}` };
+    const client = await pool.connect();
+    let locked = false;
     try {
+        await client.query('SELECT pg_advisory_lock(hashtext($1))', [MIGRATION_LOCK_NAME]);
+        locked = true;
+        await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        name VARCHAR(255) PRIMARY KEY,
+        applied_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      )
+    `);
+        const appliedResult = await client.query('SELECT name FROM schema_migrations');
+        const applied = new Set(appliedResult.rows.map((row) => row.name));
         const migrationsDir = path.resolve(process.cwd(), 'server/migrations');
         if (!fs.existsSync(migrationsDir)) {
             return { success: false, message: 'Migrations directory not found.' };
         }
         const files = fs.readdirSync(migrationsDir)
-            .filter((f) => f.endsWith('.sql'))
+            .filter((file) => file.endsWith('.sql'))
             .sort();
         for (const file of files) {
-            const filePath = path.join(migrationsDir, file);
-            const sql = fs.readFileSync(filePath, 'utf-8');
-            await pool.query(sql);
-            console.info(`[Migration] Applied ${file}`);
+            if (applied.has(file))
+                continue;
+            const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+            try {
+                await client.query('BEGIN');
+                await client.query(sql);
+                await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [file]);
+                await client.query('COMMIT');
+                applied.add(file);
+                console.info(`[Migration] Applied ${file}`);
+            }
+            catch (error) {
+                await client.query('ROLLBACK');
+                throw error;
+            }
         }
-        // Seed default baseline accounts if users table is empty (preserving data if accounts exist)
-        const usersCount = await pool.query('SELECT COUNT(*) FROM users');
-        if (parseInt(usersCount.rows[0]?.count || '0', 10) === 0) {
-            console.info('[Migration] Seeding baseline studio accounts into PostgreSQL...');
-            await pool.query(`
-        INSERT INTO users (id, name, email, phone, age, role, token_balance, suspended, password_hash)
-        VALUES 
-          ('usr_admin_001', 'The Creators Admin', 'thecreators.pvt.ltd@gmail.com', '+91 98765 43210', 28, 'admin', 5000, false, '$2b$10$FHDR5npUPT2UVLG5G.b7V.Hh3bRIxVk/hveSHMNpNYE6a6GQjYnn2'),
-          ('usr_client_001', 'Arjun Sharma', 'client@thecreators.tech', '+91 98111 22334', 26, 'client', 150, false, '$2b$10$7d3NSvQM6yMmTFvhBXchyeTtK5WbLbjHqc8dEyRXqe7ETi7kVk40O')
-        ON CONFLICT (id) DO NOTHING;
-      `);
-            // Seed baseline demo project for client
-            await pool.query(`
-        INSERT INTO projects (id, project_id, client_id, client_name, client_email, client_phone, age, service, title, description, requirements, budget, deadline, status, progress, token_charged)
-        VALUES (
-          'proj_001',
-          'TCR-2026-N9X42A',
-          'usr_client_001',
-          'Arjun Sharma',
-          'client@thecreators.tech',
-          '+91 98111 22334',
-          26,
-          'website-development',
-          'Enterprise Fintech Landing Architecture',
-          'High-conversion, sub-second responsive marketing portal with interactive calculators and real-time lead capture.',
-          'React, Next.js, WCAG AA compliance, custom brand typography, dynamic currency visualizer.',
-          'Custom — Let''s Discuss',
-          '2026-11-15',
-          'in_progress',
-          65,
-          0
-        )
-        ON CONFLICT (id) DO NOTHING;
-      `);
-            await pool.query(`
-        INSERT INTO project_updates (id, project_id, author_name, author_role, message)
-        VALUES (
-          'upd_1',
-          'proj_001',
-          'The Creators Engineering',
-          'admin',
-          'Sprint 2 completed: Interactive calculator component and responsive navigation tested on iOS/Android.'
-        )
-        ON CONFLICT (id) DO NOTHING;
-      `);
-            await pool.query(`
-        INSERT INTO audit_logs (id, actor, action, detail)
-        VALUES ('log_init_001', 'System', 'database.seed', 'PostgreSQL baseline studio accounts and tables initialized.')
-        ON CONFLICT (id) DO NOTHING;
-      `);
-        }
-        console.info('[Migration] Database tables, columns, indexes, and sessions verified successfully.');
         return { success: true, message: 'All migrations executed successfully.' };
     }
-    catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn('[Migration Warning] Could not apply migrations:', msg);
-        return { success: false, message: msg };
+    catch (error) {
+        console.warn('[Migration Warning] Could not apply migrations.');
+        return { success: false, message: 'Migration failed. Check the database migration logs.' };
+    }
+    finally {
+        if (locked) {
+            try {
+                await client.query('SELECT pg_advisory_unlock(hashtext($1))', [MIGRATION_LOCK_NAME]);
+            }
+            catch {
+                // Releasing the client also releases its session-level lock.
+            }
+        }
+        client.release();
     }
 }

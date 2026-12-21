@@ -10,11 +10,12 @@ export type User = {
   tokenBalance: number;
   suspended: boolean;
   createdAt: string;
-  passwordHash: string;
+  passwordHash?: string;
   authProvider?: 'email' | 'google';
   googleId?: string | null;
   avatarUrl?: string | null;
   referralCode?: string | null;
+  emailVerified?: boolean;
 };
 
 export type PublicUser = Omit<User, 'passwordHash'>;
@@ -96,14 +97,7 @@ export type AuditLog = {
   createdAt: string;
 };
 
-export type PasswordResetToken = {
-  token: string;
-  tokenHash: string;
-  email: string;
-  userId: string;
-  expiresAt: number;
-  used: boolean;
-};
+
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type Language = 'en' | 'hi';

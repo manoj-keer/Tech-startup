@@ -5,6 +5,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { app } from './app.js';
 import { runMigrations } from './migrate.js';
 import { isDbConfigured, checkDbConnection } from './db.js';
+import { assertProductionSecurityConfig } from './security-config.js';
 
 // Port resolution:
 // In the AI Studio / Cloud Run container environment:
@@ -25,23 +26,32 @@ if (isCompiledProductionServer) {
 }
 
 async function bootstrap() {
+  if (process.env.NODE_ENV === 'production') assertProductionSecurityConfig();
+
+
   console.info('====================================================');
   console.info('   THE CREATORS — Production Backend Core');
   console.info('   "Build. Break. On Demand."');
   console.info('====================================================');
 
-  // Verify database status safely
+  // Production must never serve authenticated traffic on volatile fallback data.
+  if (process.env.NODE_ENV === 'production' && !isDbConfigured) {
+    throw new Error('DATABASE_URL is required in production.');
+  }
   if (isDbConfigured) {
     const conn = await checkDbConnection();
-    if (conn.ok) {
-      console.info('[Database] PostgreSQL connection established.');
-      await runMigrations();
+    if (!conn.ok) {
+      if (process.env.NODE_ENV === 'production') throw new Error(conn.message);
+      console.warn('[Database] PostgreSQL is unreachable.');
     } else {
-      console.warn('[Database] PostgreSQL is unreachable:', conn.message);
-      console.warn('[Database] Server will start safely with fallback persistence.');
+      console.info('[Database] PostgreSQL connection established.');
+      const migrations = await runMigrations();
+      if (!migrations.success && process.env.NODE_ENV === 'production') {
+        throw new Error('Migration failed.');
+      }
     }
   } else {
-    console.info('[Database] DATABASE_URL is not set. Operating in resilient standalone mode.');
+    console.info('[Database] DATABASE_URL is not set. Development volatile mode only.');
   }
 
   // Serve frontend static build in production deployment if dist exists
@@ -86,6 +96,6 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  console.error('[Fatal Bootstrap Error]:', err instanceof Error ? err.message : String(err));
+  console.error('[Fatal Bootstrap Error]: Startup failed. Check the required environment configuration and database connectivity.');
   process.exit(1);
 });

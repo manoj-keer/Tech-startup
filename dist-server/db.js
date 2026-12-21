@@ -1,45 +1,53 @@
 import 'dotenv/config';
 import pg from 'pg';
 const { Pool } = pg;
-// Read configuration from environment
 const rawDbUrl = process.env.DATABASE_URL?.trim();
 export const isDbConfigured = Boolean(rawDbUrl && rawDbUrl.length > 0);
+function databaseSsl(connectionString) {
+    if (process.env.NODE_ENV !== 'production')
+        return undefined;
+    let hostname = '';
+    try {
+        hostname = new URL(connectionString).hostname;
+    }
+    catch {
+        // Let pg report an invalid connection string; do not silently disable TLS.
+    }
+    if (['localhost', '127.0.0.1', '::1'].includes(hostname))
+        return undefined;
+    return {
+        // Certificate verification is the default. A provider-specific opt-out must
+        // be explicit and documented rather than being the accidental default.
+        rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+        ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA } : {}),
+    };
+}
 let pool = null;
-if (isDbConfigured) {
+if (isDbConfigured && rawDbUrl) {
     try {
         pool = new Pool({
             connectionString: rawDbUrl,
-            ssl: process.env.NODE_ENV === 'production' && !rawDbUrl?.includes('localhost') && !rawDbUrl?.includes('127.0.0.1')
-                ? { rejectUnauthorized: false }
-                : undefined,
+            ssl: databaseSsl(rawDbUrl),
             max: 10,
             idleTimeoutMillis: 30000,
             connectionTimeoutMillis: 5000,
         });
         pool.on('error', (err) => {
-            // Do not log connection string or secrets
-            console.warn('[Database Pool Warning] Idle client encountered an error:', err.message);
+            // Do not log the connection string or credentials.
+            console.warn('[Database Pool Warning] Idle client encountered an error.');
         });
     }
     catch (err) {
-        console.warn('[Database Init] Failed to initialize connection pool:', err instanceof Error ? err.message : String(err));
+        console.warn('[Database Init] Failed to initialize connection pool.');
         pool = null;
     }
 }
 else {
-    // Clear report without crashing
-    console.info('[Database Notice] DATABASE_URL is not set. Service is operating with in-memory persistence layer.');
+    console.info(`[Database Notice] DATABASE_URL is not set. ${process.env.NODE_ENV === 'production' ? 'Production storage is unavailable.' : 'Development volatile storage may be used.'}`);
 }
-/**
- * Checks whether the PostgreSQL database is reachable.
- * Never throws; returns { ok: boolean; message: string }.
- */
 export async function checkDbConnection() {
     if (!pool || !isDbConfigured) {
-        return {
-            ok: false,
-            message: 'DATABASE_URL is not configured.',
-        };
+        return { ok: false, message: 'DATABASE_URL is not configured.' };
     }
     try {
         const client = await pool.connect();
@@ -51,18 +59,14 @@ export async function checkDbConnection() {
             client.release();
         }
     }
-    catch (err) {
-        const msg = err instanceof Error ? err.message : 'Connection failed';
-        return { ok: false, message: `Database unreachable: ${msg}` };
+    catch {
+        // Do not expose internal hosts, ports, or driver details through /api/ready.
+        return { ok: false, message: 'Database unreachable.' };
     }
 }
-/**
- * Safe query execution wrapper.
- */
 export async function query(text, params) {
-    if (!pool) {
+    if (!pool)
         throw new Error('Database is not configured.');
-    }
     return pool.query(text, params);
 }
 export { pool };

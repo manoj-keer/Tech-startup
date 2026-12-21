@@ -77,9 +77,9 @@ export function RegisterPage({ navigate }: RegisterPageProps) {
         turnstileToken,
       });
 
-      if (res.success && res.user) {
-        push('success', `Account created successfully! Welcome to The Creators.`);
-        navigate('/dashboard');
+      if (res.success) {
+        push('success', res.message || 'Account created. Check your inbox to verify your email.');
+        navigate('/login');
       } else {
         setTurnstileToken(null);
         setTurnstileResetKey((k) => k + 1);

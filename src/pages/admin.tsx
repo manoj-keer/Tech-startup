@@ -174,7 +174,7 @@ export function AdminPage({ navigate, initialTab = 'overview' }: AdminPageProps)
   const [newRole, setNewRole] = useState<'client' | 'admin'>('client');
   const [roleLoading, setRoleLoading] = useState(false);
   const [resetModalUser, setResetModalUser] = useState<AdminUserItem | null>(null);
-  const [resetResult, setResetResult] = useState<{ resetToken: string; resetPath: string; expiresInMinutes: number } | null>(null);
+  const [resetResult, setResetResult] = useState<{ expiresInMinutes: number; message: string } | null>(null);
   const [resetLoading, setResetLoading] = useState(false);
 
   const loadUsers = useCallback(async (page = 1) => {
@@ -393,12 +393,8 @@ export function AdminPage({ navigate, initialTab = 'overview' }: AdminPageProps)
     setResetLoading(true);
     try {
       const res = await generateAdminPasswordResetLink(resetModalUser.id);
-      setResetResult({
-        resetToken: res.resetToken,
-        resetPath: res.resetPath,
-        expiresInMinutes: res.expiresInMinutes,
-      });
-      push('success', 'Single-use password reset link generated.');
+      setResetResult({ expiresInMinutes: res.expiresInMinutes, message: res.message });
+      push('success', 'Single-use password reset link sent to the account email.');
     } catch (err: unknown) {
       push('error', err instanceof Error ? err.message : 'Failed to generate reset link.');
     } finally {
@@ -2121,42 +2117,15 @@ export function AdminPage({ navigate, initialTab = 'overview' }: AdminPageProps)
                 </div>
               </>
             ) : (
-              <>
+              <div className="space-y-4">
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
-                  Password reset link generated successfully! This link is single-use and expires in {resetResult.expiresInMinutes} minutes.
+                  {resetResult.message} The link expires in {resetResult.expiresInMinutes} minutes.
                 </div>
-
-                <Field label="Direct Reset URL">
-                  <div className="flex items-center gap-2">
-                    <Input
-                      readOnly
-                      value={`${window.location.origin}${resetResult.resetPath}`}
-                      className="font-mono text-xs select-all"
-                    />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleCopy(`${window.location.origin}${resetResult.resetPath}`, 'Reset URL copied')}
-                    >
-                      <IconCopy className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </Field>
-
+                <p className="text-xs text-[var(--color-muted)]">For security, the raw reset token is not shown or stored in the browser.</p>
                 <div className="flex justify-end pt-4 border-t border-[var(--color-line)]">
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() => {
-                      setResetModalUser(null);
-                      setResetResult(null);
-                    }}
-                  >
-                    Done
-                  </Button>
+                  <Button variant="primary" size="sm" onClick={() => { setResetModalUser(null); setResetResult(null); }}>Done</Button>
                 </div>
-              </>
+              </div>
             )}
           </div>
         )}

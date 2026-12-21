@@ -105,6 +105,9 @@ Session and application security
 Variable	Purpose
 `SESSION_SECRET`	Server-side secret used by security-related signing functionality
 `JWT_SECRET`	Server-side secret used by compatible signing functionality
+`REFERRAL_HMAC_SECRET`	Dedicated stable secret for referral attribution signatures
+`BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_ADMIN_NAME`	One-time explicit administrator provisioning/rotation; never a default login
+`DB_SSL_REJECT_UNAUTHORIZED`, `DB_SSL_CA`	Optional PostgreSQL TLS verification settings; verification is the default
 Use independently generated, high-entropy values in production. Do not reuse passwords or publish secret values. Review the current server implementation before rotating secrets because rotation can affect signed data or active sessions.
 Transactional email / password recovery
 The current server supports SMTP-style configuration and recognizes these variable names:
@@ -114,7 +117,9 @@ Variable	Purpose
 `SMTP_USER`	SMTP account username
 `SMTP_PASS`	SMTP account password or provider-issued app password
 `SMTP_FROM`	Sender identity displayed on outgoing email
-`ADMIN_EMAIL`	Server-side sender/account configuration where applicable
+`ADMIN_EMAIL`	Optional support/sender address; leave empty unless explicitly configured
+Verification and password-recovery email
+Email verification is required for password accounts. The server stores only hashes of verification/reset tokens, uses the configured `FRONTEND_URL` for links, and never returns raw tokens to the browser. Existing password-only accounts must verify or reset their email before signing in.
 The server also contains compatibility aliases for some email providers:
 Host: `EMAIL_HOST`, `MAIL_HOST`
 Port: `EMAIL_PORT`, `MAIL_PORT`
@@ -157,6 +162,7 @@ Build and Quality Checks
 Run the available project checks:
 ```bash
 npm run typecheck
+npm test
 npm run lint
 npm run build
 ```
@@ -209,7 +215,7 @@ Store a hash of the token rather than the raw token.
 Apply a limited validity period.
 Reject invalid, expired, or previously used tokens.
 Avoid revealing whether an email address is registered.
-Require the configured email transport before reporting successful dispatch.
+Require the configured email transport before creating an active reset token; delivery failures are logged without revealing account existence.
 Revoke existing sessions after a successful password reset.
 Email delivery checklist
 If reset messages do not arrive:
@@ -235,9 +241,9 @@ Google Sign-In requires a configured Google OAuth client and matching authorized
 Before enabling it in a deployment:
 Configure the OAuth consent and client settings in Google Cloud.
 Add the correct frontend origin.
-Add the callback URI required by the current server implementation.
+Google Identity Services uses `POST /api/auth/google`; no `/api/auth/google/callback` route is required.
 Configure the client ID in the appropriate server and frontend environment settings.
-Test the complete sign-in and callback flow using a safe test account.
+Test the complete sign-in flow using a safe test account.
 Never place a Google client secret in frontend variables or browser code.
 Database and Migrations
 The project uses PostgreSQL. SQL migrations are located in `server/migrations/`.
@@ -256,6 +262,7 @@ Frontend hosting
 Configure the frontend build command and output directory from `vercel.json`:
 Build command: `npm run build:client`
 Output directory: `dist`
+The existing `/api` rewrite in `vercel.json` proxies same-origin API requests to the configured Render backend. For a direct cross-origin deployment, set `VITE_API_BASE_URL` to the exact Render backend origin (without `/api` or a trailing slash) instead. Keep `FRONTEND_URL` on the backend set to the exact Vercel origin in either mode.
 Set only browser-safe build variables in the frontend hosting environment. In particular, never configure database credentials, SMTP passwords, Turnstile secret keys, or other private credentials as `VITE_*` variables.
 Backend hosting
 Deploy the Express server using the server build/start scripts:
@@ -264,7 +271,9 @@ npm run build:server
 npm run start:server
 ```
 Configure private server environment variables in the backend hosting provider's secret/environment settings.
-The backend needs network access to the configured PostgreSQL database and email provider. Configure frontend origins and OAuth/Turnstile hostnames for the actual production domains.
+The backend needs network access to the configured PostgreSQL database and email provider. Set `FRONTEND_URL` to the exact Vercel origin and configure OAuth/Turnstile hostnames for that domain. Production startup fails closed if the database, migrations, frontend origin, or referral HMAC secret is missing.
+
+See [docs/SECURITY_ROLLOUT.md](docs/SECURITY_ROLLOUT.md) for backup, administrator rotation, existing-account verification, migration, staged rollout, and rollback steps.
 Deployment settings can differ by hosting provider. Verify the provider's current Node.js runtime and start-command requirements before deployment.
 Security and Privacy
 Security is a shared responsibility across application code, deployment settings, and third-party providers.
